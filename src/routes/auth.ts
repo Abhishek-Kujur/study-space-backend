@@ -1,0 +1,33 @@
+import { Router } from 'express';
+import {
+  register,
+  login,
+  getMe,
+  registerManager,
+  forgotPassword,
+  resetPassword,
+  changePassword,
+} from '../controllers/authController';
+import { authenticate, authorizeRoles } from '../middleware/auth';
+
+const router = Router();
+
+// Public routes
+router.post('/register', register);
+router.post('/login', login);
+router.post('/forgot-password', forgotPassword);
+router.post('/reset-password', resetPassword);
+
+// Protected: any authenticated user
+router.get('/me', authenticate, getMe);
+router.post('/change-password', authenticate, changePassword);
+
+// Protected: admin only
+router.post(
+  '/register-manager',
+  authenticate,
+  authorizeRoles('admin'),
+  registerManager,
+);
+
+export default router;
