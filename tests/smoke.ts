@@ -95,17 +95,21 @@ async function createBooking(
   seatId: number,
   planId: number,
   date: string,
-  useWalletCredit = false
-): Promise<ApiResponse<{ subscription: { id: number; amount_paid: number | string; wallet_discount: number | string } }>> {
-  const result = await request<{ subscription: { id: number; amount_paid: number | string; wallet_discount: number | string } }>('/bookings', {
+  options: { useWalletCredit?: boolean; legacyEndDate?: string; shift?: 'full' | 'first_half' | 'second_half' } = {}
+) {
+  const { useWalletCredit, legacyEndDate, shift = 'full' } = options;
+  const result = await request<{ subscription: {
+    id: number; end_date: string; days_booked: number; closed_days_skipped: number;
+    amount_paid: number | string; wallet_discount: number | string;
+  } }>('/bookings', {
     method: 'POST',
     token,
     body: {
       seat_id: seatId,
       pricing_plan_id: planId,
       start_date: date,
-      end_date: date,
-      shift: 'full',
+      ...(legacyEndDate ? { end_date: legacyEndDate } : {}),
+      shift,
       ...(useWalletCredit ? { use_wallet_credit: true } : {}),
     },
   });
@@ -163,6 +167,12 @@ async function main(): Promise<void> {
     expectStatus(plansResult, 200, 'list pricing plans');
     const dailyPlan = plansResult.body.plans.find((plan) => plan.duration_type === 'daily' && plan.shift_type === 'full');
     assert(dailyPlan, 'seeded daily full-day pricing plan is missing');
+    const weeklyPlan = plansResult.body.plans.find((plan) => plan.duration_type === 'weekly' && plan.shift_type === 'full');
+    assert(weeklyPlan, 'seeded weekly full-day pricing plan is missing');
+    const weeklyFirst = plansResult.body.plans.find((plan) => plan.duration_type === 'weekly' && plan.shift_type === 'first_half');
+    const weeklySecond = plansResult.body.plans.find((plan) => plan.duration_type === 'weekly' && plan.shift_type === 'second_half');
+    const monthlyFull = plansResult.body.plans.find((plan) => plan.duration_type === 'monthly' && plan.shift_type === 'full');
+    assert(weeklyFirst && weeklySecond && monthlyFull, 'weekly half-day and monthly full-day plans are required');
 
     const seatsResult = await request<{ seats: Array<{ id: number; seat_identifier: string }> }>('/seats', { token: managerToken });
     expectStatus(seatsResult, 200, 'manager lists seats');
@@ -201,10 +211,138 @@ async function main(): Promise<void> {
     const dailyPrice = Number(dailyPlan.price);
     assert(Number(balanceAfterClosure.body.credit_balance) === dailyPrice, 'closure credit did not match the daily full-day price');
 
+    // Find an unused window so creating test closures cannot credit real bookings.
+    let startOffset = 121;
+    for (; startOffset <= 180; startOffset += 9) {
+      const dates = [futureDate(startOffset), futureDate(startOffset + 8)];
+      const [[used]] = await pool.query<any[]>(
+        'SELECT 1 FROM library_closures WHERE closure_date BETWEEN ? AND ? UNION ALL ' +
+        'SELECT 1 FROM seat_allocations WHERE allocation_date BETWEEN ? AND ? LIMIT 1',
+        [...dates, ...dates]
+      );
+      if (!used) break;
+    }
+    assert(startOffset <= 180, 'could not find an unused weekly test window');
+    const weeklyStart = futureDate(startOffset);
+    const weeklyEnd = futureDate(startOffset + 8);
+    const weeklyClosures = await request<{ closure_ids: number[]; allocations_removed: number }>('/closures', {
+      method: 'POST', token: managerToken,
+      body: {
+        start_date: futureDate(startOffset + 1),
+        end_date: futureDate(startOffset + 2),
+        reason: 'Smoke weekly extension ' + suffix,
+      },
+    });
+    expectStatus(weeklyClosures, 201, 'schedule two closures during the weekly pass');
+    closureIds.push(...weeklyClosures.body.closure_ids);
+    assert(weeklyClosures.body.allocations_removed === 0, 'weekly closure window should have no allocations');
+
+    type TierAvailability = { query: { end_date: string; active_days: number; closed_days_skipped: number; allocation_dates: string[] }; seats: { id: number }[] };
+    const weeklyPath = '/seats/availability?start_date=' + weeklyStart + '&pricing_plan_id=' + weeklyPlan.id;
+    const weeklySeats = await request<TierAvailability>(weeklyPath);
+    expectStatus(weeklySeats, 200, 'weekly availability skips scheduled closures');
+    assert(weeklySeats.body.query.end_date === weeklyEnd &&
+      weeklySeats.body.query.active_days === 7 && weeklySeats.body.query.closed_days_skipped === 2,
+      'weekly availability should extend by two days');
+    const [blockedSeat, openSeat] = weeklySeats.body.seats;
+    assert(blockedSeat && openSeat, 'weekly extension test needs two available seats');
+
+    const closedStart = await request('/seats/availability?start_date=' + closureDate + '&pricing_plan_id=' + dailyPlan.id);
+    expectStatus(closedStart, 409, 'plan availability on a closed start date');
+    const durationOnly = await request<TierAvailability>(
+      '/seats/availability?start_date=' + weeklyStart + '&duration_type=weekly&shift=full'
+    );
+    expectStatus(durationOnly, 200, 'availability by duration and shift');
+    assert(durationOnly.body.query.end_date === weeklyEnd, 'duration-only schedule should match plan availability');
+
+    const blocker = await createBooking(studentB.token, blockedSeat.id, dailyPlan.id, weeklyEnd, { legacyEndDate: futureDate(startOffset + 12) });
+    expectStatus(blocker, 201, 'create daily booking on extended weekly end date');
+    assert(blocker.body.subscription.end_date === weeklyEnd && blocker.body.subscription.days_booked === 1,
+      'daily plan must allocate one day even with a supplied legacy end_date');
+    const weeklyWithBlocker = await request<TierAvailability>(weeklyPath);
+    expectStatus(weeklyWithBlocker, 200, 'weekly availability checks extended end date');
+    assert(!weeklyWithBlocker.body.seats.some((seat) => seat.id === blockedSeat.id), 'extended end date blocks seat availability');
+    expectStatus(await createBooking(studentA.token, blockedSeat.id, weeklyPlan.id, weeklyStart), 409, 'weekly collision on extended end date');
+
+    const weeklyBooking = await createBooking(studentA.token, openSeat.id, weeklyPlan.id, weeklyStart);
+    expectStatus(weeklyBooking, 201, 'book weekly pass without client end_date');
+    assert(weeklyBooking.body.subscription.end_date === weeklyEnd &&
+      weeklyBooking.body.subscription.days_booked === 7 && weeklyBooking.body.subscription.closed_days_skipped === 2,
+      'weekly booking should include seven active study days and skip two closures');
+    const [studyDates] = await pool.query<any[]>(
+      "SELECT DATE_FORMAT(allocation_date, '%Y-%m-%d') AS study_day FROM seat_allocations " +
+      'WHERE subscription_id = ? ORDER BY allocation_date',
+      [weeklyBooking.body.subscription.id]
+    );
+    const expectedStudyDates = [0, 3, 4, 5, 6, 7, 8].map((offset) => futureDate(startOffset + offset));
+    assert(JSON.stringify(studyDates.map((row) => row.study_day)) === JSON.stringify(expectedStudyDates),
+      'allocation rows should match the open dates only');
+
+    const ownBookings = await request<{ bookings: { id: number; allocation_dates: string[] }[] }>(
+      '/bookings/my', { token: studentA.token }
+    );
+    expectStatus(ownBookings, 200, 'student reads booked study dates');
+    const bookedWeek = ownBookings.body.bookings.find((booking) => booking.id === weeklyBooking.body.subscription.id);
+    assert(JSON.stringify(bookedWeek?.allocation_dates) === JSON.stringify(expectedStudyDates),
+      'the dashboard should receive actual allocations without skipped closures');
+
+    // Use a later week with three free cubicles so student rules are tested independently of seat collisions.
+    let overlapWeek: { start: string; snapshot: TierAvailability } | undefined;
+    for (let offset = 190; offset <= 280; offset += 1) {
+      const start = futureDate(offset);
+      const result = await request<TierAvailability>(
+        '/seats/availability?start_date=' + start + '&pricing_plan_id=' + weeklyPlan.id
+      );
+      if (result.status === 409) continue;
+      expectStatus(result, 200, 'find available week for student collision checks');
+      if (result.body.seats.length >= 3) {
+        overlapWeek = { start, snapshot: result.body };
+        break;
+      }
+    }
+    assert(overlapWeek, 'student collision tests need three available cubicles for a week');
+    const overlapStart = overlapWeek.start;
+    const [seatA, seatB, seatC] = overlapWeek.snapshot.seats;
+    const [dayOne, dayTwo, dayThree] = overlapWeek.snapshot.query.allocation_dates;
+    const firstHalf = { shift: 'first_half' } as const;
+    const secondHalf = { shift: 'second_half' } as const;
+
+    const simultaneous = await Promise.all([
+      createBooking(studentA.token, seatA.id, weeklyFirst.id, overlapStart, firstHalf),
+      createBooking(studentA.token, seatB.id, weeklyFirst.id, overlapStart, firstHalf),
+    ]);
+    assert(simultaneous.filter((result) => result.status === 201).length === 1 &&
+      simultaneous.filter((result) => result.status === 409).length === 1,
+      'concurrent first-half bookings on different cubicles must produce one booking and one student conflict');
+    const firstHalfSeat = simultaneous[0].status === 201 ? seatA : seatB;
+    const freeSeat = firstHalfSeat.id === seatA.id ? seatB : seatA;
+
+    const duplicateHalf = await createBooking(studentA.token, freeSeat.id, weeklyFirst.id, overlapStart, firstHalf);
+    expectStatus(duplicateHalf, 409, 'reject duplicate half-shift on a different cubicle');
+    assert('error' in duplicateHalf.body && String(duplicateHalf.body.error).includes('booking for this shift'), 'expected a duplicate shift error');
+    for (const plan of [weeklyPlan, monthlyFull]) {
+      const overlap = await createBooking(studentA.token, freeSeat.id, plan.id, overlapStart);
+      expectStatus(overlap, 409, 'reject ' + plan.duration_type + ' full day overlapping a first-half plan');
+      assert('error' in overlap.body && String(overlap.body.error).includes('cannot overlap an existing active subscription'), 'expected a full-day tier conflict');
+    }
+
+    expectStatus(await createBooking(studentB.token, seatC.id, weeklyFirst.id, overlapStart, firstHalf), 201, 'create first half for complementary coverage');
+    expectStatus(await createBooking(studentB.token, firstHalfSeat.id, weeklySecond.id, overlapStart, secondHalf), 201, 'allow complementary half-shift');
+    const bothHalves = await createBooking(studentB.token, freeSeat.id, dailyPlan.id, dayOne);
+    expectStatus(bothHalves, 409, 'reject daily full day when student holds both halves');
+    assert('error' in bothHalves.body && String(bothHalves.body.error).includes('full-day coverage'), 'expected a full-day coverage error for both halves');
+
+    for (const day of [dayOne, dayTwo, dayThree]) {
+      expectStatus(await createBooking(studentA.token, freeSeat.id, dailyPlan.id, day), 201, 'allow daily full day over a single half on ' + day);
+    }
+    const alreadyFull = await createBooking(studentA.token, seatC.id, dailyPlan.id, dayThree);
+    expectStatus(alreadyFull, 409, 'reject daily full day when student already holds a full-day pass');
+    assert('error' in alreadyFull.body && String(alreadyFull.body.error).includes('full-day coverage'), 'expected a full-day coverage error for a full shift');
+
     // Closure dates must reject new bookings; then validate wallet deduction and persisted transaction.
     expectStatus(await createBooking(studentA.token, seatIds.get('C2')!, dailyPlan.id, closureDate), 409, 'booking on closed date');
     const walletSlot = await findAvailableSlot(1);
-    const walletBooking = await createBooking(studentA.token, walletSlot.seats[0].id, dailyPlan.id, walletSlot.date, true);
+    const walletBooking = await createBooking(studentA.token, walletSlot.seats[0].id, dailyPlan.id, walletSlot.date, { useWalletCredit: true });
     expectStatus(walletBooking, 201, 'booking with wallet credit');
     assert(Number(walletBooking.body.subscription.wallet_discount) === dailyPrice, 'wallet discount should consume the available credit');
     assert(Number(walletBooking.body.subscription.amount_paid) === 0, 'wallet-credit booking should save zero amount_paid');
@@ -234,13 +372,24 @@ async function main(): Promise<void> {
     expectStatus(reassigned, 200, 'conflict-free reassignment');
     assert(reassigned.body.new_seat_id === reassignSlot.seats[2].id && reassigned.body.allocations_moved === 1, 'reassignment did not move the expected allocation');
 
-    // Seat operational toggle is staff-only and accepts both values.
-    expectStatus(await request(`/seats/${seatIds.get('C20')}/operational`, {
-      method: 'PATCH', token: managerToken, body: { is_operational: false },
-    }), 200, 'manager disables seat');
-    expectStatus(await request(`/seats/${seatIds.get('C20')}/operational`, {
-      method: 'PATCH', token: adminToken, body: { is_operational: true },
-    }), 200, 'admin restores seat');
+    // Exercise both operational values, then restore the original state.
+    const seat20 = seatIds.get('C20')!;
+    const [[originalSeat]] = await pool.query<any[]>('SELECT is_operational FROM seats WHERE id = ?', [seat20]);
+    const operationalPath = '/seats/' + seat20 + '/operational';
+    try {
+      expectStatus(await request(operationalPath, {
+        method: 'PATCH', token: managerToken, body: { is_operational: false },
+      }), 200, 'manager disables seat');
+      expectStatus(await request(operationalPath, {
+        method: 'PATCH', token: adminToken, body: { is_operational: true },
+      }), 200, 'admin enables seat');
+    } finally {
+      if (!originalSeat.is_operational) {
+        expectStatus(await request(operationalPath, {
+          method: 'PATCH', token: adminToken, body: { is_operational: false },
+        }), 200, 'admin restores original offline seat state');
+      }
+    }
 
     // Maintenance lifecycle and staff RBAC.
     const maintenance = await request<{ request_id: number }>('/maintenance', {
@@ -298,7 +447,7 @@ async function main(): Promise<void> {
       method: 'POST', body: { token: resetRows[0].token, password: studentPassword },
     }), 400, 'reset token is single-use');
 
-    console.log('✅ Smoke checks passed: seed data, password recovery, booking RBAC, closures/refunds, wallet deductions, reassignment, seat operations, maintenance, and notices.');
+    console.log('✅ Smoke checks passed: seed data, password recovery, booking RBAC, student shift collisions, closure extensions and refunds, wallet deductions, reassignment, seat operations, maintenance, and notices.');
   } catch (error) {
     activeError = error;
   } finally {

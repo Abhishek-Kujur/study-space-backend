@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
-import { RowDataPacket, ResultSetHeader } from 'mysql2/promise';
+import { PoolConnection, RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import pool from '../db';
-import { expandDateRange, isValidDate, todayUTC } from '../utils/dateHelpers';
+import { isValidDate, todayUTC } from '../utils/dateHelpers';
+import { calculateBookingSchedule, type Duration } from '../utils/bookingSchedule';
 
 const VALID_SHIFTS = ['full', 'first_half', 'second_half'] as const;
 type Shift = typeof VALID_SHIFTS[number];
@@ -14,6 +15,58 @@ function conflictingShifts(shift: Shift): string[] {
   }
 }
 
+type StudentAllocation = {
+  allocation_date: string;
+  shift: Shift;
+  subscription_id: number;
+  seat_identifier: string;
+  start_date: string;
+  end_date: string;
+};
+
+function findStudentConflict(
+  dates: string[],
+  allocations: StudentAllocation[],
+  requestedShift: Shift,
+  duration: Duration
+) {
+  const allocationsByDate = new Map<string, StudentAllocation[]>();
+  for (const allocation of allocations) {
+    const existing = allocationsByDate.get(allocation.allocation_date) ?? [];
+    existing.push(allocation);
+    allocationsByDate.set(allocation.allocation_date, existing);
+  }
+
+  const occupiedDays = dates.flatMap((date) => {
+    const passes = allocationsByDate.get(date);
+    return passes ? [{ allocation_date: date, passes }] : [];
+  });
+  const fullDay = occupiedDays.find(({ passes }) =>
+    passes.some((pass) => pass.shift === 'full') ||
+    (passes.some((pass) => pass.shift === 'first_half') &&
+     passes.some((pass) => pass.shift === 'second_half'))
+  );
+  if (fullDay) {
+    return { error: 'You already have full-day coverage on this date.', conflict: fullDay };
+  }
+  if (requestedShift !== 'full') {
+    const duplicate = occupiedDays.find(({ passes }) => passes.some((pass) => pass.shift === requestedShift));
+    if (duplicate) {
+      return {
+        error: 'You already have a booking for this shift on overlapping dates. You can only add the complementary half-shift or non-overlapping dates.',
+        conflict: duplicate,
+      };
+    }
+  } else if (duration !== 'daily' && occupiedDays.length > 0) {
+    return {
+      error: 'A Weekly or Monthly Full Day pass cannot overlap an existing active subscription. Book non-overlapping dates or add the complementary half-shift instead.',
+      conflict: occupiedDays[0],
+    };
+  }
+
+  return null;
+}
+
 // ─────────────────────────────────────────────────────────────
 // POST /api/bookings  — Protected: student only
 // ─────────────────────────────────────────────────────────────
@@ -22,219 +75,186 @@ export const createBooking = async (
   res: Response,
   next: NextFunction
 ): Promise<void> => {
-  const conn = await pool.getConnection();
+  let conn: PoolConnection | undefined;
+  let transactionOpen = false;
 
   try {
-    const { seat_id, pricing_plan_id, start_date, end_date, shift, use_wallet_credit } = req.body;
+    const { seat_id, pricing_plan_id, start_date, shift, use_wallet_credit } = req.body ?? {};
     const userId = req.user!.id;
-
-    // ── Validate inputs ───────────────────────────────────────
-    const errors: string[] = [];
-    if (!seat_id         || typeof seat_id         !== 'number') errors.push('seat_id must be a number.');
-    if (!pricing_plan_id || typeof pricing_plan_id !== 'number') errors.push('pricing_plan_id must be a number.');
-    if (!isValidDate(start_date)) errors.push('start_date must be a valid YYYY-MM-DD date.');
-    if (!isValidDate(end_date))   errors.push('end_date must be a valid YYYY-MM-DD date.');
-    if (!shift || !VALID_SHIFTS.includes(shift as Shift)) {
-      errors.push(`shift must be one of: ${VALID_SHIFTS.join(', ')}.`);
-    }
-
-    if (errors.length) {
-      conn.release();
-      res.status(422).json({ error: 'Validation failed.', details: errors });
+    if (!Number.isSafeInteger(seat_id) || seat_id < 1 ||
+        !Number.isSafeInteger(pricing_plan_id) || pricing_plan_id < 1 ||
+        !isValidDate(start_date) || !VALID_SHIFTS.includes(shift)) {
+      res.status(422).json({ error: 'Provide a valid seat_id, pricing_plan_id, start_date, and shift.' });
       return;
     }
-
-    const shiftVal  = shift      as Shift;
-    const startStr  = start_date as string;
-    const endStr    = end_date   as string;
-
-    if (endStr < startStr) {
-      conn.release();
-      res.status(422).json({ error: 'end_date must be on or after start_date.' });
-      return;
-    }
-
-    if (startStr < todayUTC()) {
-      conn.release();
+    if (start_date < todayUTC()) {
       res.status(422).json({ error: 'start_date cannot be in the past.' });
       return;
     }
 
-    // ── Expand date range ─────────────────────────────────────
-    let allDates: string[];
-    try {
-      allDates = expandDateRange(startStr, endStr);
-    } catch (e: any) {
-      conn.release();
-      res.status(422).json({ error: e.message });
-      return;
-    }
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+    transactionOpen = true;
 
-    // ── Check for library closure overlap ─────────────────────
-    const [closureRows] = await pool.query<RowDataPacket[]>(
-      'SELECT closure_date FROM library_closures WHERE closure_date IN (?)',
-      [allDates]
+    const [[plan]] = await conn.query<(RowDataPacket & {
+      name: string; duration_type: Duration; shift_type: Shift; price: string;
+    })[]>(
+      `SELECT name, duration_type, shift_type, price FROM pricing_plans
+       WHERE id = ? AND is_active = TRUE LOCK IN SHARE MODE`,
+      [pricing_plan_id]
     );
-    if (closureRows.length > 0) {
-      conn.release();
-      res.status(409).json({
-        error: 'Booking dates overlap with library closures.',
-        closure_dates: closureRows.map((r: any) => r.closure_date),
-      });
-      return;
-    }
-
-    // ── Validate seat and pricing plan exist ──────────────────
-    const [[seatRows], [planRows]] = await Promise.all([
-      pool.query<RowDataPacket[]>(
-        'SELECT id, seat_identifier, is_operational FROM seats WHERE id = ? LIMIT 1',
-        [seat_id]
-      ),
-      pool.query<RowDataPacket[]>(
-        'SELECT id, name, duration_type, shift_type, price FROM pricing_plans WHERE id = ? AND is_active = TRUE LIMIT 1',
-        [pricing_plan_id]
-      ),
-    ]);
-
-    if (!seatRows.length) {
-      conn.release();
-      res.status(404).json({ error: 'Seat not found.' });
-      return;
-    }
-    if (!(seatRows[0] as any).is_operational) {
-      conn.release();
-      res.status(409).json({ error: 'This seat is not currently operational.' });
-      return;
-    }
-    if (!planRows.length) {
-      conn.release();
+    if (!plan) {
       res.status(404).json({ error: 'Pricing plan not found or inactive.' });
       return;
     }
+    if (plan.shift_type !== shift) {
+      res.status(422).json({ error: 'The requested shift does not match the selected pricing plan.' });
+      return;
+    }
 
-    const plan = planRows[0] as any;
-    if (plan.shift_type !== shiftVal) {
-      conn.release();
-      res.status(422).json({
-        error: `The selected pricing plan (${plan.name}) is for shift '${plan.shift_type}', but booking shift is '${shiftVal}'.`,
+    const schedule = await calculateBookingSchedule(conn, start_date, plan.duration_type, true);
+    if (!schedule) {
+      res.status(409).json({ error: 'The library is closed on the selected start date.', closure_dates: [start_date] });
+      return;
+    }
+    const { allocationDates, endDate, closedDaysSkipped } = schedule;
+
+    // Serialize bookings for this student even when they have no allocations yet.
+    const [[student]] = await conn.query<(RowDataPacket & { credit_balance: string })[]>(
+      'SELECT credit_balance FROM users WHERE id = ? FOR UPDATE',
+      [userId]
+    );
+    if (!student) {
+      res.status(401).json({ error: 'User account no longer exists.' });
+      return;
+    }
+
+    const [studentAllocations] = await conn.query<(RowDataPacket & StudentAllocation)[]>(
+      `SELECT DATE_FORMAT(sa.allocation_date, '%Y-%m-%d') AS allocation_date,
+              sa.shift, sub.id AS subscription_id, st.seat_identifier,
+              DATE_FORMAT(sub.start_date, '%Y-%m-%d') AS start_date,
+              DATE_FORMAT(sub.end_date, '%Y-%m-%d') AS end_date
+       FROM subscriptions sub
+       JOIN seat_allocations sa ON sa.subscription_id = sub.id
+       JOIN seats st ON st.id = sa.seat_id
+       WHERE sub.user_id = ? AND sub.payment_status = 'completed' AND sa.allocation_date IN (?)
+       FOR UPDATE`,
+      [userId, allocationDates]
+    );
+    const studentConflict = findStudentConflict(allocationDates, studentAllocations, shift, plan.duration_type);
+    if (studentConflict) {
+      await conn.rollback();
+      transactionOpen = false;
+      res.status(409).json(studentConflict);
+      return;
+    }
+
+    const [[seat]] = await conn.query<RowDataPacket[]>(
+      'SELECT seat_identifier, is_operational FROM seats WHERE id = ? FOR UPDATE',
+      [seat_id]
+    );
+    if (!seat) {
+      res.status(404).json({ error: 'Seat not found.' });
+      return;
+    }
+    if (!seat.is_operational) {
+      res.status(409).json({ error: 'This seat is not currently operational.' });
+      return;
+    }
+
+    const [conflicts] = await conn.query<RowDataPacket[]>(
+      `SELECT allocation_date, shift FROM seat_allocations
+       WHERE seat_id = ? AND allocation_date IN (?) AND shift IN (?)
+       LIMIT 1 FOR UPDATE`,
+      [seat_id, allocationDates, conflictingShifts(plan.shift_type)]
+    );
+    if (conflicts.length) {
+      res.status(409).json({
+        error: 'Seat is not available for the requested dates and shift.',
+        conflict: {
+          allocation_date: conflicts[0].allocation_date,
+          existing_shift: conflicts[0].shift,
+          requested_shift: shift,
+        },
       });
       return;
     }
 
-    // ══════════════════════════════════════════════════════════
-    //  TRANSACTION START
-    // ══════════════════════════════════════════════════════════
-    await conn.beginTransaction();
+    // ── Wallet credit deduction (optional) ────────────────
+    let discount = 0;
+    let amountPaid = Number(plan.price);
 
-    try {
-      // ── Collision check (locked read) ─────────────────────
-      const blockedShifts = conflictingShifts(shiftVal);
+    if (use_wallet_credit === true) {
+      const creditBalance = Number(student.credit_balance);
+      discount = Math.min(Number(plan.price), creditBalance);
 
-      const [conflicts] = await conn.query<RowDataPacket[]>(
-        `SELECT sa.id, sa.allocation_date, sa.shift
-         FROM seat_allocations sa
-         WHERE sa.seat_id         = ?
-           AND sa.allocation_date IN (?)
-           AND sa.shift           IN (?)
-         LIMIT 1
-         FOR UPDATE`,
-        [seat_id, allDates, blockedShifts]
-      );
+      if (discount > 0) {
+        amountPaid = Number(plan.price) - discount;
 
-      if (conflicts.length > 0) {
-        await conn.rollback();
-        conn.release();
-        const conflict = conflicts[0] as any;
-        res.status(409).json({
-          error: 'Seat is not available for the requested dates and shift.',
-          conflict: {
-            allocation_date: conflict.allocation_date,
-            existing_shift:  conflict.shift,
-            requested_shift: shiftVal,
-          },
-        });
-        return;
-      }
-
-      // ── Wallet credit deduction (optional) ────────────────
-      let discount = 0;
-      let amountPaid = Number(plan.price);
-
-      if (use_wallet_credit === true) {
-        // Lock user row to read credit_balance
-        const [userRows] = await conn.query<RowDataPacket[]>(
-          'SELECT credit_balance FROM users WHERE id = ? FOR UPDATE',
-          [userId]
+        // Deduct from user balance
+        await conn.query(
+          'UPDATE users SET credit_balance = credit_balance - ? WHERE id = ?',
+          [discount, userId]
         );
-        const creditBalance = Number((userRows[0] as any).credit_balance);
-        discount = Math.min(Number(plan.price), creditBalance);
 
-        if (discount > 0) {
-          amountPaid = Number(plan.price) - discount;
-
-          // Deduct from user balance
-          await conn.query(
-            'UPDATE users SET credit_balance = credit_balance - ? WHERE id = ?',
-            [discount, userId]
-          );
-
-          // Log wallet transaction
-          await conn.query<ResultSetHeader>(
-            `INSERT INTO wallet_transactions (user_id, amount, type, status, description)
-             VALUES (?, ?, 'booking_deduction', 'completed', ?)`,
-            [userId, discount, `Wallet credit applied to booking`]
-          );
-        }
+        // Log wallet transaction
+        await conn.query<ResultSetHeader>(
+          `INSERT INTO wallet_transactions (user_id, amount, type, status, description)
+           VALUES (?, ?, 'booking_deduction', 'completed', ?)`,
+          [userId, discount, `Wallet credit applied to booking`]
+        );
       }
-
-      // ── Insert subscription ───────────────────────────────
-      const [subResult] = await conn.query<ResultSetHeader>(
-        `INSERT INTO subscriptions
-           (user_id, seat_id, pricing_plan_id, start_date, end_date, shift, payment_status, amount_paid)
-         VALUES (?, ?, ?, ?, ?, ?, 'completed', ?)`,
-        [userId, seat_id, pricing_plan_id, startStr, endStr, shiftVal, amountPaid]
-      );
-      const subscriptionId = subResult.insertId;
-
-      // ── Bulk-insert seat_allocations ───────────────────────
-      const allocationRows = allDates.map((date) => [seat_id, subscriptionId, date, shiftVal]);
-      await conn.query<ResultSetHeader>(
-        `INSERT INTO seat_allocations (seat_id, subscription_id, allocation_date, shift)
-         VALUES ?`,
-        [allocationRows]
-      );
-
-      // ── Commit ────────────────────────────────────────────
-      await conn.commit();
-      conn.release();
-
-      res.status(201).json({
-        message: 'Booking created successfully.',
-        subscription: {
-          id:              subscriptionId,
-          user_id:         userId,
-          seat_id,
-          pricing_plan_id,
-          seat_identifier: (seatRows[0] as any).seat_identifier,
-          plan_name:       plan.name,
-          price:           plan.price,
-          wallet_discount: discount,
-          amount_paid:     amountPaid,
-          start_date:      startStr,
-          end_date:        endStr,
-          shift:           shiftVal,
-          payment_status:  'completed',
-          days_booked:     allDates.length,
-        },
-      });
-    } catch (txErr) {
-      await conn.rollback();
-      conn.release();
-      throw txErr;
     }
+
+    // ── Insert subscription ───────────────────────────────
+    const [subResult] = await conn.query<ResultSetHeader>(
+      `INSERT INTO subscriptions
+         (user_id, seat_id, pricing_plan_id, start_date, end_date, shift, payment_status, amount_paid)
+       VALUES (?, ?, ?, ?, ?, ?, 'completed', ?)`,
+      [userId, seat_id, pricing_plan_id, start_date, endDate, shift, amountPaid]
+    );
+    const subscriptionId = subResult.insertId;
+
+    // ── Bulk-insert seat_allocations ───────────────────────
+    const allocationRows = allocationDates.map((date) => [seat_id, subscriptionId, date, shift]);
+    await conn.query<ResultSetHeader>(
+      `INSERT INTO seat_allocations (seat_id, subscription_id, allocation_date, shift)
+       VALUES ?`,
+      [allocationRows]
+    );
+
+    // ── Commit ────────────────────────────────────────────
+    await conn.commit();
+    transactionOpen = false;
+
+    res.status(201).json({
+      message: 'Booking created successfully.',
+      subscription: {
+        id:              subscriptionId,
+        user_id:         userId,
+        seat_id,
+        pricing_plan_id,
+        seat_identifier: seat.seat_identifier,
+        plan_name:       plan.name,
+        price:           plan.price,
+        wallet_discount: discount,
+        amount_paid:     amountPaid,
+        start_date:      start_date,
+        end_date:        endDate,
+        shift:           shift,
+        payment_status:  'completed',
+        days_booked:     allocationDates.length,
+        closed_days_skipped: closedDaysSkipped,
+      },
+    });
   } catch (err) {
-    try { conn.release(); } catch (_) { /* already released */ }
     next(err);
+  } finally {
+    try {
+      if (transactionOpen) await conn?.rollback();
+    } finally {
+      conn?.release();
+    }
   }
 };
 
@@ -249,11 +269,13 @@ export const getMyBookings = async (
   try {
     const userId = req.user!.id;
 
-    const [rows] = await pool.query<RowDataPacket[]>(
+    const [rows] = await pool.query<(RowDataPacket & {
+      id: number; allocation_date: string | null;
+    })[]>(
       `SELECT
          sub.id,
-         sub.start_date,
-         sub.end_date,
+         DATE_FORMAT(sub.start_date, '%Y-%m-%d') AS start_date,
+         DATE_FORMAT(sub.end_date, '%Y-%m-%d') AS end_date,
          sub.shift,
          sub.payment_status,
          sub.amount_paid,
@@ -264,19 +286,30 @@ export const getMyBookings = async (
          pp.name           AS plan_name,
          pp.duration_type,
          pp.shift_type,
-         pp.price
+         pp.price,
+         DATE_FORMAT(sa.allocation_date, '%Y-%m-%d') AS allocation_date
        FROM subscriptions sub
        JOIN seats         s  ON s.id  = sub.seat_id
        JOIN pricing_plans pp ON pp.id = sub.pricing_plan_id
+       LEFT JOIN seat_allocations sa ON sa.subscription_id = sub.id
+         AND sa.allocation_date >= UTC_DATE()
+         AND sub.payment_status = 'completed'
        WHERE sub.user_id = ?
-       ORDER BY sub.created_at DESC`,
+       ORDER BY sub.created_at DESC, sub.id DESC, sa.allocation_date`,
       [userId]
     );
 
-    res.status(200).json({
-      count: rows.length,
-      bookings: rows,
-    });
+    const bookingsById = new Map<number, { allocation_dates: string[]; [key: string]: unknown }>();
+    for (const { allocation_date, ...subscription } of rows) {
+      let booking = bookingsById.get(subscription.id);
+      if (!booking) {
+        booking = { ...subscription, allocation_dates: [] };
+        bookingsById.set(subscription.id, booking);
+      }
+      if (allocation_date) booking.allocation_dates.push(allocation_date);
+    }
+    const bookings = [...bookingsById.values()];
+    res.status(200).json({ count: bookings.length, bookings });
   } catch (err) {
     next(err);
   }

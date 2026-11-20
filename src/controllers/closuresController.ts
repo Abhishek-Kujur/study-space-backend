@@ -13,7 +13,7 @@ async function getDailyRate(): Promise<number> {
 export const listClosures = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const [rows] = await pool.query<RowDataPacket[]>(
-      'SELECT id, closure_date, reason, created_by, created_at FROM library_closures ORDER BY closure_date DESC'
+      "SELECT id, DATE_FORMAT(closure_date, '%Y-%m-%d') AS closure_date, reason, created_by, created_at FROM library_closures ORDER BY library_closures.closure_date DESC"
     );
     res.json({ closures: rows });
   } catch (err) {
