@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { RowDataPacket } from 'mysql2/promise';
 import { isValidDate } from '../utils/dateHelpers';
+import { calculateBookingSchedule, isDuration, type Duration } from '../utils/bookingSchedule';
 import pool from '../db';
 
 const VALID_SHIFTS = ['full', 'first_half', 'second_half'] as const;
@@ -23,29 +24,59 @@ export const getAvailableSeats = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { start_date, end_date, shift } = req.query;
-
-    const errors: string[] = [];
-    if (!isValidDate(start_date)) errors.push('start_date must be a valid YYYY-MM-DD date.');
-    if (!isValidDate(end_date))   errors.push('end_date must be a valid YYYY-MM-DD date.');
-    if (!shift || !VALID_SHIFTS.includes(shift as Shift)) {
-      errors.push(`shift must be one of: ${VALID_SHIFTS.join(', ')}.`);
+    const { start_date, end_date, shift, pricing_plan_id, duration_type } = req.query;
+    const hasTier = pricing_plan_id !== undefined || duration_type !== undefined;
+    if (!isValidDate(start_date) ||
+        (shift !== undefined && !VALID_SHIFTS.includes(shift as Shift)) ||
+        (pricing_plan_id === undefined && shift === undefined)) {
+      res.status(422).json({ error: 'Provide a valid start_date and a shift or pricing_plan_id.' });
+      return;
     }
-
-    if (errors.length) {
-      res.status(422).json({ error: 'Validation failed.', details: errors });
+    if (duration_type !== undefined && !isDuration(duration_type)) {
+      res.status(422).json({ error: 'duration_type must be daily, weekly, or monthly.' });
       return;
     }
 
-    const startStr = start_date as string;
-    const endStr   = end_date   as string;
-    const shiftVal = shift       as Shift;
-
-    if (endStr < startStr) {
-      res.status(422).json({ error: 'end_date must be on or after start_date.' });
+    let duration: Duration | undefined = duration_type;
+    let shiftVal = shift as Shift;
+    if (pricing_plan_id !== undefined) {
+      const id = Number(pricing_plan_id);
+      if (typeof pricing_plan_id !== 'string' || !/^\d+$/.test(pricing_plan_id) ||
+          !Number.isSafeInteger(id) || id < 1) {
+        res.status(422).json({ error: 'pricing_plan_id must be a positive integer.' });
+        return;
+      }
+      const [[plan]] = await pool.query<(RowDataPacket & { duration_type: Duration; shift_type: Shift })[]>(
+        'SELECT duration_type, shift_type FROM pricing_plans WHERE id = ? AND is_active = TRUE',
+        [id]
+      );
+      if (!plan) {
+        res.status(404).json({ error: 'Pricing plan not found or inactive.' });
+        return;
+      }
+      if ((duration && duration !== plan.duration_type) || (shift && shift !== plan.shift_type)) {
+        res.status(422).json({ error: 'The requested duration or shift does not match the pricing plan.' });
+        return;
+      }
+      duration = plan.duration_type;
+      shiftVal = plan.shift_type;
+    }
+    if (duration === 'daily' && shiftVal !== 'full') {
+      res.status(422).json({ error: 'Daily passes are Full Day only.' });
       return;
     }
 
+    const schedule = duration ? await calculateBookingSchedule(pool, start_date, duration) : undefined;
+    if (schedule === null) {
+      res.status(409).json({ error: 'The library is closed on the selected start date.', closure_dates: [start_date] });
+      return;
+    }
+    // Existing subscription moves still query their explicit remaining date range.
+    const endStr = schedule?.endDate ?? end_date;
+    if (!isValidDate(endStr) || endStr < start_date) {
+      res.status(422).json({ error: 'end_date must be a valid date on or after start_date when no tier is supplied.' });
+      return;
+    }
     const blockedShifts = conflictingShifts(shiftVal);
 
     const [seats] = await pool.query<any[]>(
@@ -59,15 +90,22 @@ export const getAvailableSeats = async (
            SELECT 1
            FROM seat_allocations sa
            WHERE sa.seat_id        = s.id
-             AND sa.allocation_date BETWEEN ? AND ?
+             AND sa.allocation_date ${hasTier ? 'IN (?)' : 'BETWEEN ? AND ?'}
              AND sa.shift          IN (?)
          )
        ORDER BY s.seat_identifier`,
-      [startStr, endStr, blockedShifts]
+      schedule ? [schedule.allocationDates, blockedShifts] : [start_date, endStr, blockedShifts]
     );
 
     res.status(200).json({
-      query: { start_date: startStr, end_date: endStr, shift: shiftVal },
+      query: {
+        start_date, end_date: endStr, shift: shiftVal,
+        ...(schedule && {
+          active_days: schedule.activeDays,
+          closed_days_skipped: schedule.closedDaysSkipped,
+          allocation_dates: schedule.allocationDates,
+        }),
+      },
       available_count: seats.length,
       seats,
     });

@@ -2,21 +2,12 @@
 // Idempotent migration: creates new tables and adds missing columns.
 // Run with: npm run db:migrate
 
-import dotenv from 'dotenv';
-dotenv.config();
-
 import mysql from 'mysql2/promise';
+import { databaseOptions } from '../db';
 import type { RowDataPacket } from 'mysql2/promise';
 
 async function run() {
-  const connection = await mysql.createConnection({
-    host: process.env.DB_HOST || 'localhost',
-    port: Number(process.env.DB_PORT) || 3306,
-    user: process.env.DB_USER || 'root',
-    password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_NAME || 'library_management',
-    multipleStatements: true,
-  });
+  const connection = await mysql.createConnection({ ...databaseOptions, multipleStatements: true });
 
   const sql = `
     SET FOREIGN_KEY_CHECKS = 0;

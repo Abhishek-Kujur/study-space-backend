@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import type { RowDataPacket } from 'mysql2/promise';
 import pool from '../db';
 import { JwtPayload, UserRole, UserStatus } from '../types';
 
@@ -241,106 +242,151 @@ export const registerManager = async (
 };
 
 // ─────────────────────────────────────────────────────────────
-// POST /api/auth/forgot-password   — Public
-// Generates a 1-hour token, saves in password_resets, logs link
-// ─────────────────────────────────────────────────────────────
-export const forgotPassword = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
+// POST /api/auth/forgot-password — Public
+const RESET_REQUEST_MESSAGE =
+  'If an account exists for that email address, we sent a password reset link valid for 15 minutes.';
+const INVALID_RESET_MESSAGE = 'Invalid or expired reset link. Request a new link.';
+
+async function issuePasswordReset(email: string) {
+  const conn = await pool.getConnection();
   try {
-    const { email } = req.body;
-    // Always return 200 regardless of whether the email exists (security best practice)
-    const [rows] = typeof email === 'string' && email.trim()
-      ? await pool.query<any[]>(
-          'SELECT id FROM users WHERE email = ? AND deleted_at IS NULL LIMIT 1',
-          [email.trim().toLowerCase()]
-        )
-      : [[]];
-
-    if (rows.length > 0) {
-      const userId = rows[0].id;
-      const token = crypto.randomBytes(32).toString('hex');
-      const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour from now
-
-      // Delete any existing tokens for this user
-      await pool.query('DELETE FROM password_resets WHERE user_id = ?', [userId]);
-
-      // Insert new token
-      await pool.query(
-        'INSERT INTO password_resets (user_id, token, expires_at) VALUES (?, ?, ?)',
-        [userId, token, expiresAt]
-      );
-
-      // Log the link to backend console (no SMTP in dev)
-      console.log('────────────────────────────────────────────');
-      console.log('🔑 Password Reset Link:');
-      console.log(`   http://localhost:3000/reset-password?token=${token}`);
-      console.log('────────────────────────────────────────────');
+    await conn.beginTransaction();
+    // Use the account row to serialize token replacement and redemption.
+    const [[account]] = await conn.query<(RowDataPacket & { id: number; email: string })[]>(
+      'SELECT id, email FROM users WHERE email = ? AND deleted_at IS NULL FOR UPDATE',
+      [email]
+    );
+    if (!account) {
+      await conn.commit();
+      return null;
     }
 
-    res.status(200).json({
-      message: 'If an account with that email exists, a password reset link has been generated. Check the backend console.',
-    });
-  } catch (err) {
-    next(err);
+    const token = crypto.randomBytes(32).toString('hex');
+    await conn.query('DELETE FROM password_resets WHERE user_id = ?', [account.id]);
+    await conn.query(
+      'INSERT INTO password_resets (user_id, token, expires_at) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 15 MINUTE))',
+      [account.id, token]
+    );
+    await conn.commit();
+    return { email: account.email, token };
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
   }
+}
+
+async function deliverPasswordReset(email: string, resetUrl: string): Promise<void> {
+  if (process.env.NODE_ENV !== 'production') {
+    console.log('Password reset link (valid for 15 minutes):', resetUrl);
+    return;
+  }
+
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) {
+    console.error('Password reset email is unavailable. RESEND_API_KEY is missing.');
+    return;
+  }
+
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+        to: [email],
+        subject: 'Reset your StudySpace.lib password',
+        text: [
+          'Use the link below to reset your StudySpace.lib password.',
+          'This link is valid for 15 minutes and can be used once.',
+          resetUrl,
+          'If you did not request a password reset, you can ignore this email.',
+        ].join('\n\n'),
+      }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) {
+      console.error('Resend rejected the password reset email. HTTP status:', response.status);
+    }
+    await response.body?.cancel();
+  } catch {
+    console.error('Password reset email could not be delivered through Resend.');
+  }
+}
+
+export const forgotPassword = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 255) {
+      const reset = await issuePasswordReset(email);
+      if (reset) {
+        const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/$/, '');
+        const resetUrl = `${frontendUrl}/reset-password?token=${reset.token}`;
+        // Provider latency and errors must not change the public response.
+        void deliverPasswordReset(reset.email, resetUrl);
+      }
+    }
+  } catch {
+    console.error('Could not create a password reset request.');
+  }
+  res.status(200).json({ message: RESET_REQUEST_MESSAGE });
 };
 
-// ─────────────────────────────────────────────────────────────
-// POST /api/auth/reset-password   — Public
-// Verifies token & expiry, updates password_hash, deletes token
-// ─────────────────────────────────────────────────────────────
+// POST /api/auth/reset-password — Public
 export const resetPassword = async (
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { token, password } = req.body;
-
+    const { token, password } = req.body ?? {};
     if (!token || typeof token !== 'string') {
       res.status(422).json({ error: 'token is required.' });
       return;
     }
-    if (!password || typeof password !== 'string' || password.length < 8) {
+    if (typeof password !== 'string' || password.length < 8) {
       res.status(422).json({ error: 'password must be at least 8 characters.' });
       return;
     }
 
-    // Look up the token
-    const [rows] = await pool.query<any[]>(
-      'SELECT id, user_id, expires_at FROM password_resets WHERE token = ? LIMIT 1',
+    const [[reset]] = await pool.query<(RowDataPacket & { id: number; user_id: number })[]>(
+      'SELECT id, user_id FROM password_resets WHERE token = ? AND expires_at > NOW()',
       [token]
     );
-
-    if (rows.length === 0) {
-      res.status(400).json({ error: 'Invalid or expired reset token.' });
+    if (!reset) {
+      res.status(400).json({ error: INVALID_RESET_MESSAGE });
       return;
     }
 
-    const resetRow = rows[0];
-    const now = new Date();
-
-    if (new Date(resetRow.expires_at) < now) {
-      // Token expired — delete it
-      await pool.query('DELETE FROM password_resets WHERE id = ?', [resetRow.id]);
-      res.status(400).json({ error: 'Invalid or expired reset token.' });
-      return;
-    }
-
-    // Hash the new password
     const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      // Lock the user before the token, in the same order as the issuer.
+      const [[account]] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM users WHERE id = ? AND deleted_at IS NULL FOR UPDATE',
+        [reset.user_id]
+      );
+      const [[activeToken]] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM password_resets WHERE id = ? AND user_id = ? AND expires_at > NOW() FOR UPDATE',
+        [reset.id, reset.user_id]
+      );
+      if (!account || !activeToken) {
+        await conn.rollback();
+        res.status(400).json({ error: INVALID_RESET_MESSAGE });
+        return;
+      }
 
-    // Update the user's password
-    await pool.query(
-      'UPDATE users SET password_hash = ? WHERE id = ?',
-      [passwordHash, resetRow.user_id]
-    );
-
-    // Delete the used token
-    await pool.query('DELETE FROM password_resets WHERE id = ?', [resetRow.id]);
+      await conn.query('UPDATE users SET password_hash = ? WHERE id = ?', [passwordHash, reset.user_id]);
+      await conn.query('DELETE FROM password_resets WHERE id = ?', [reset.id]);
+      await conn.commit();
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
 
     res.status(200).json({ message: 'Password reset successful. You can now log in with your new password.' });
   } catch (err) {

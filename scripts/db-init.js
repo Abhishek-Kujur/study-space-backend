@@ -7,23 +7,7 @@ const mysql = require('mysql2/promise');
 const path  = require('path');
 const fs    = require('fs');
 
-// ── Load .env manually (no extra deps) ──────────────────────
-const envPath = path.resolve(__dirname, '../.env');
-if (!fs.existsSync(envPath)) {
-  console.error('❌  .env file not found at', envPath);
-  process.exit(1);
-}
-fs.readFileSync(envPath, 'utf8')
-  .split('\n')
-  .forEach((line) => {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) return;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx === -1) return;
-    const key   = trimmed.slice(0, eqIdx).trim();
-    const value = trimmed.slice(eqIdx + 1).trim();
-    if (!(key in process.env)) process.env[key] = value;
-  });
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const {
   DB_HOST     = 'localhost',
@@ -34,7 +18,7 @@ const {
 } = process.env;
 
 if (!DB_USER || !DB_NAME) {
-  console.error('❌  DB_USER and DB_NAME must be set in .env');
+  console.error('❌  DB_USER and DB_NAME must be set');
   process.exit(1);
 }
 
@@ -67,6 +51,7 @@ const statements = stripped
     user:     DB_USER,
     password: DB_PASSWORD,
     database: DB_NAME,
+    ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
     multipleStatements: false, // execute one at a time for clear errors
   });
 
