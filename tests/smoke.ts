@@ -427,25 +427,52 @@ async function main(): Promise<void> {
     expectStatus(await request(`/notices/${personalNotice.body.notice_id}`, { method: 'DELETE', token: managerToken }), 200, 'manager deletes notice');
     noticeIds.splice(noticeIds.indexOf(personalNotice.body.notice_id), 1);
 
-    // Forgot-password returns the same status for known, unknown, and malformed email input.
-    expectStatus(await request('/auth/forgot-password', { method: 'POST', body: { email: `smoke-a-${suffix}@example.test` } }), 200, 'forgot password for known user');
-    expectStatus(await request('/auth/forgot-password', { method: 'POST', body: { email: `missing-${suffix}@example.test` } }), 200, 'forgot password for unknown user');
-    expectStatus(await request('/auth/forgot-password', { method: 'POST', body: {} }), 200, 'forgot password for malformed input');
-    const [resetRows] = await pool.query<any[]>(
-      'SELECT token, expires_at FROM password_resets WHERE user_id = ? LIMIT 1',
-      [studentA.id]
-    );
-    assert(resetRows.length === 1, 'forgot-password did not persist a reset token');
-    assert(new Date(resetRows[0].expires_at).getTime() > Date.now(), 'password reset token is already expired');
-    expectStatus(await request('/auth/reset-password', {
-      method: 'POST', body: { token: resetRows[0].token, password: resetPassword },
-    }), 200, 'reset password');
+    const recoveryEmail = `smoke-a-${suffix}@example.test`;
+    const askForReset = (body: { email?: string }) => request('/auth/forgot-password', { method: 'POST', body });
+    const readResetTokens = async () => {
+      const [tokens] = await pool.query<any[]>(
+        `SELECT token, expires_at > NOW() AS is_valid,
+                TIMESTAMPDIFF(SECOND, created_at, expires_at) AS lifetime_seconds
+         FROM password_resets WHERE user_id = ?`,
+        [studentA.id]
+      );
+      return tokens;
+    };
+    const submitReset = (token: string) => request('/auth/reset-password', {
+      method: 'POST', body: { token, password: resetPassword },
+    });
+
+    const known = await askForReset({ email: recoveryEmail });
+    expectStatus(known, 200, 'forgot password for known user');
+    for (const body of [{ email: `missing-${suffix}@example.test` }, { email: 'malformed' }, {}]) {
+      const result = await askForReset(body);
+      expectStatus(result, 200, 'forgot password for unknown or malformed email');
+      assert(result.body.message === known.body.message, 'reset requests must return the same response');
+    }
+
+    const initialTokens = await readResetTokens();
+    assert(initialTokens.length === 1 && initialTokens[0].is_valid, 'forgot-password should persist one valid token');
+    assert(Number(initialTokens[0].lifetime_seconds) === 900, 'the token must expire exactly 15 minutes after issuance');
+
+    expectStatus(await askForReset({ email: recoveryEmail }), 200, 'request a replacement reset token');
+    const replacementTokens = await readResetTokens();
+    assert(replacementTokens.length === 1 && replacementTokens[0].token !== initialTokens[0].token,
+      'a new request must replace the prior token');
+    expectStatus(await submitReset(initialTokens[0].token), 400, 'superseded reset token is rejected');
+
+    await pool.query('UPDATE password_resets SET expires_at = NOW() WHERE user_id = ?', [studentA.id]);
+    expectStatus(await submitReset(replacementTokens[0].token), 400, 'reset token is rejected at or after expiry');
+
+    expectStatus(await askForReset({ email: recoveryEmail }), 200, 'request a valid reset token');
+    const [validToken] = await readResetTokens();
+    assert(validToken?.is_valid, 'missing valid reset token');
+    const attempts = await Promise.all([submitReset(validToken.token), submitReset(validToken.token)]);
+    assert(attempts.map((attempt) => attempt.status).sort().join(',') === '200,400',
+      'concurrent reset attempts must consume the token once');
+    assert((await readResetTokens()).length === 0, 'a successful reset must delete the used token');
     expectStatus(await request('/auth/login', {
-      method: 'POST', body: { email: `smoke-a-${suffix}@example.test`, password: resetPassword },
+      method: 'POST', body: { email: recoveryEmail, password: resetPassword },
     }), 200, 'login after password reset');
-    expectStatus(await request('/auth/reset-password', {
-      method: 'POST', body: { token: resetRows[0].token, password: studentPassword },
-    }), 400, 'reset token is single-use');
 
     console.log('✅ Smoke checks passed: seed data, password recovery, booking RBAC, student shift collisions, closure extensions and refunds, wallet deductions, reassignment, seat operations, maintenance, and notices.');
   } catch (error) {

@@ -11,6 +11,12 @@ REST API and transactional booking engine (`study-space-backend`) for a 20-cubic
   - **NO** Zod (`zod`) — use native TypeScript request validation.
   - **NO** external SMTP/email dependencies in dev (password reset URLs log directly to the backend console).
 
+### Deployment and local defaults
+
+- **`DB_SSL`:** Set to `true` to enable TLS for MySQL with `rejectUnauthorized: false`. This setting encrypts traffic and disables server certificate verification. When false or unset, SSL stays disabled for local MySQL. The API pool, migration, seed, demo seed, and schema initializer all honor this setting.
+- **`CORS_ORIGIN`:** Set an exact browser origin or a comma-separated list, for example `https://study-space.vercel.app,http://localhost:3000`. Express echoes the request origin only if it matches the list. If the list is empty in development, it uses `FRONTEND_URL` or `http://localhost:3000`. Production requires an explicit list to allow cross-origin browser access.
+- **`GET /api/health`:** Public in all environments. Returns HTTP 200 with `status: 'ok'` and an ISO 8601 UTC `timestamp`. This endpoint checks that the API is responding without requiring authentication or a database connection.
+
 ---
 
 ## 2. Role-Based Access Control (RBAC) & Middleware Security
@@ -193,4 +199,6 @@ A closure recorded **after** a booking is created uses the automatic wallet cred
 
 ### F. Password Management
 - **Authenticated Change (`POST /api/auth/change-password`):** Verifies `currentPassword` against `users.password_hash` (`401` on mismatch), enforces `newPassword !== currentPassword` (`400`), and updates `password_hash`.
-- **Console-Logged Recovery (`POST /api/auth/forgot-password` & `POST /api/auth/reset-password`):** Stores a 1-hour hex token in `password_resets`, prints `http://localhost:3000/reset-password?token=<token>` to the server console, and always returns `200 OK` to prevent email enumeration.
+- **Password recovery (`POST /api/auth/forgot-password`):** For a matching account, replace prior reset tokens in one transaction and insert a new token with a 15-minute database expiry. The endpoint returns the same generic `200 OK` for all requests.
+- **Delivery:** Production uses Node's built-in `fetch` to send through Resend. Configure `NODE_ENV=production`, `FRONTEND_URL` as the public HTTPS frontend URL, `RESEND_API_KEY`, and `EMAIL_FROM` from a verified sending domain. The URL defaults to `http://localhost:3000` locally. The sender fallback is Resend's test address `onboarding@resend.dev`. Development logs the link to the backend console. Production logs delivery failures without including the link.
+- **Password reset (`POST /api/auth/reset-password`):** The database checks `expires_at > NOW()`. The password update and token deletion commit together so a link can be redeemed only once.

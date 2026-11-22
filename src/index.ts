@@ -16,12 +16,26 @@ import noticesRouter    from './routes/notices';
 const app: Application = express();
 const PORT = process.env.PORT || 5000;
 
+// A blank allowlist defaults to the frontend in development and stays empty in production.
+const configuredOrigins = (process.env.CORS_ORIGIN ?? '').split(',')
+  .map((origin) => origin.trim().replace(/\/$/, ''))
+  .filter(Boolean);
+const allowedOrigins = new Set(configuredOrigins);
+if (allowedOrigins.size === 0 && process.env.NODE_ENV !== 'production') {
+  const frontendOrigin = process.env.FRONTEND_URL?.trim() || 'http://localhost:3000';
+  allowedOrigins.add(frontendOrigin.replace(/\/$/, ''));
+}
+
 // --- CORS Middleware (Native) ---
-app.use((_req: Request, res: Response, next: NextFunction) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
-  if (_req.method === 'OPTIONS') {
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.get('Origin');
+  res.vary('Origin');
+  if (origin && allowedOrigins.has(origin)) {
+    res.set('Access-Control-Allow-Origin', origin);
+    res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.set('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  }
+  if (req.method === 'OPTIONS') {
     res.sendStatus(200);
     return;
   }
@@ -45,7 +59,7 @@ app.use('/api/notices',       noticesRouter);
 
 // --- Health Check ---
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.status(200).json({ status: 'ok', message: 'Library Management API is running.' });
+  res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
 // --- 404 Handler ---
