@@ -72,8 +72,20 @@ Managed via idempotent scripts (`npm run db:init`, `npm run db:migrate`, `npm ru
    - `duration_type` (`ENUM('daily', 'weekly', 'monthly')`)
    - `shift` (`ENUM('full', 'first_half', 'second_half')`)
    - `price` (`DECIMAL(10, 2)`)
-   - `start_time` (`VARCHAR(20)`) — e.g., `'06:00 AM'`
-   - `end_time` (`VARCHAR(20)`) — e.g., `'10:00 PM'`
+   - `start_time` (`VARCHAR(20)`) — e.g., `'08:00 AM'` (or `'02:00 PM'` for Second Half)
+   - `end_time` (`VARCHAR(20)`) — e.g., `'08:00 PM'` (`'10:00 PM'` for Weekly Second Half; `'02:00 PM'` for First Half)
+
+   Seeded default schedule (`npm run db:seed`):
+
+   | Tier | Duration | Shift | Price (INR) | Start Time | End Time |
+   | :--- | :--- | :--- | ---: | :--- | :--- |
+   | **Daily — Full Day** | 1 Day | `full` | ₹180.00 | 08:00 AM | 08:00 PM |
+   | **Weekly — First Half** | 7 Days | `first_half` | ₹550.00 | 08:00 AM | 02:00 PM |
+   | **Weekly — Second Half** | 7 Days | `second_half` | ₹550.00 | 02:00 PM | 10:00 PM |
+   | **Weekly — Full Day** | 7 Days | `full` | ₹1,050.00 | 08:00 AM | 08:00 PM |
+   | **Monthly — First Half** | 30 Days | `first_half` | ₹1,800.00 | 08:00 AM | 02:00 PM |
+   | **Monthly — Second Half** | 30 Days | `second_half` | ₹1,800.00 | 02:00 PM | 08:00 PM |
+   | **Monthly — Full Day** | 30 Days | `full` | ₹3,500.00 | 08:00 AM | 08:00 PM |
 
 3. **`seats`**
    - `id` (`INT, PK, AUTO_INCREMENT`)

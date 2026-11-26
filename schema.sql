@@ -70,12 +70,12 @@ CREATE TABLE IF NOT EXISTS `pricing_plans` (
   KEY `idx_pricing_plans_active` (`is_active`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Seed: pricing plans from specs.md
+-- Seed: pricing plans
 INSERT IGNORE INTO `pricing_plans` (`name`, `duration_type`, `shift_type`, `price`) VALUES
   ('Daily Full Day',          'daily',   'full',       180.00),
   ('Weekly Full Day',         'weekly',  'full',       1050.00),
-  ('Weekly First Half',       'weekly',  'first_half', 500.00),
-  ('Weekly Second Half',      'weekly',  'second_half',500.00),
+  ('Weekly First Half',       'weekly',  'first_half', 550.00),
+  ('Weekly Second Half',      'weekly',  'second_half',550.00),
   ('Monthly Full Day',        'monthly', 'full',       3500.00),
   ('Monthly First Half',      'monthly', 'first_half', 1800.00),
   ('Monthly Second Half',     'monthly', 'second_half',1800.00);
