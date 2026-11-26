@@ -45,13 +45,13 @@ async function run() {
 
   // 3. Seed pricing plans with start_time and end_time
   const plans = [
-    { name: 'Daily — Full Day',       duration_type: 'daily',   shift_type: 'full',        price: 180.00,  start_time: '06:00 AM', end_time: '10:00 PM' },
-    { name: 'Weekly — Full Day',      duration_type: 'weekly',  shift_type: 'full',        price: 1050.00, start_time: '06:00 AM', end_time: '10:00 PM' },
-    { name: 'Weekly — First Half',    duration_type: 'weekly',  shift_type: 'first_half',  price: 500.00,  start_time: '06:00 AM', end_time: '02:00 PM' },
-    { name: 'Weekly — Second Half',   duration_type: 'weekly',  shift_type: 'second_half', price: 500.00,  start_time: '02:00 PM', end_time: '10:00 PM' },
-    { name: 'Monthly — Full Day',     duration_type: 'monthly', shift_type: 'full',        price: 3500.00, start_time: '06:00 AM', end_time: '10:00 PM' },
-    { name: 'Monthly — First Half',   duration_type: 'monthly', shift_type: 'first_half',  price: 1800.00, start_time: '06:00 AM', end_time: '02:00 PM' },
-    { name: 'Monthly — Second Half',  duration_type: 'monthly', shift_type: 'second_half', price: 1800.00, start_time: '02:00 PM', end_time: '10:00 PM' },
+    { name: 'Daily — Full Day',       duration_type: 'daily',   shift_type: 'full',        price: 180.00,  start_time: '08:00 AM', end_time: '08:00 PM' },
+    { name: 'Weekly — Full Day',      duration_type: 'weekly',  shift_type: 'full',        price: 1050.00, start_time: '08:00 AM', end_time: '08:00 PM' },
+    { name: 'Weekly — First Half',    duration_type: 'weekly',  shift_type: 'first_half',  price: 550.00,  start_time: '08:00 AM', end_time: '02:00 PM' },
+    { name: 'Weekly — Second Half',   duration_type: 'weekly',  shift_type: 'second_half', price: 550.00,  start_time: '02:00 PM', end_time: '10:00 PM' },
+    { name: 'Monthly — Full Day',     duration_type: 'monthly', shift_type: 'full',        price: 3500.00, start_time: '08:00 AM', end_time: '08:00 PM' },
+    { name: 'Monthly — First Half',   duration_type: 'monthly', shift_type: 'first_half',  price: 1800.00, start_time: '08:00 AM', end_time: '02:00 PM' },
+    { name: 'Monthly — Second Half',  duration_type: 'monthly', shift_type: 'second_half', price: 1800.00, start_time: '02:00 PM', end_time: '08:00 PM' },
   ];
 
   for (const p of plans) {
