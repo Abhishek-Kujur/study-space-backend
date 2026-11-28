@@ -474,7 +474,115 @@ async function main(): Promise<void> {
       method: 'POST', body: { email: recoveryEmail, password: resetPassword },
     }), 200, 'login after password reset');
 
-    console.log('✅ Smoke checks passed: seed data, password recovery, booking RBAC, student shift collisions, closure extensions and refunds, wallet deductions, reassignment, seat operations, maintenance, and notices.');
+    // Pagination & search on GET /api/users and GET /api/bookings.
+    const usersPage = await request<{
+      data: Array<{ id: number; email: string }>;
+      pagination: { page: number; limit: number; total: number; totalPages: number };
+    }>(`/users?role=student&page=1&limit=10&search=smoke-a-${suffix}&status=inactive`, { token: adminToken });
+    expectStatus(usersPage, 200, 'paginated student search');
+    assert(
+      usersPage.body.pagination?.page === 1 &&
+      usersPage.body.pagination?.limit === 10 &&
+      usersPage.body.data.some((u) => u.id === studentA.id),
+      'paginated GET /api/users did not return matching studentA'
+    );
+
+    const usersLegacyLimit = await request<{ users: Array<{ id: number }> }>(
+      `/users?role=student&search=smoke-b-${suffix}&limit=15`,
+      { token: managerToken }
+    );
+    expectStatus(usersLegacyLimit, 200, 'legacy array search with limit');
+    assert(usersLegacyLimit.body.users.some((u) => u.id === studentB.id), 'async student search did not find studentB');
+
+    const bookingsPage = await request<{
+      data: Array<{ id: number; user_email: string }>;
+      pagination: { page: number; limit: number; total: number; totalPages: number };
+    }>(`/bookings?page=1&limit=10&search=smoke-a-${suffix}`, { token: managerToken });
+    expectStatus(bookingsPage, 200, 'paginated bookings search');
+    assert(
+      bookingsPage.body.pagination?.page === 1 &&
+      bookingsPage.body.data.length >= 1 &&
+      bookingsPage.body.data.every((b) => b.user_email.includes(`smoke-a-${suffix}`)),
+      'paginated GET /api/bookings did not filter accurately'
+    );
+
+    // Dynamic cubicle capacity control (Admin only).
+    expectStatus(await request('/seats/capacity', {
+      method: 'POST', token: managerToken, body: { target_count: seatsResult.body.seats.length + 1 },
+    }), 403, 'manager cannot change cubicle capacity');
+    expectStatus(await request('/seats/capacity', {
+      method: 'POST', token: adminToken, body: { target_count: 0 },
+    }), 422, 'capacity rejects count below 1');
+
+    const originalSeatCount = seatsResult.body.seats.length;
+    const targetUp = originalSeatCount + 2;
+    const scaledUp = await request<{
+      previous_count: number;
+      current_count: number;
+      added: number;
+      removed: number;
+      warning: string | null;
+    }>('/seats/capacity', {
+      method: 'POST', token: adminToken, body: { target_count: targetUp },
+    });
+    expectStatus(scaledUp, 200, 'admin scales cubicle capacity up');
+    assert(
+      scaledUp.body.previous_count === originalSeatCount &&
+      scaledUp.body.current_count === targetUp &&
+      scaledUp.body.added === 2 &&
+      scaledUp.body.removed === 0 &&
+      scaledUp.body.warning === null,
+      'scale-up capacity response mismatch'
+    );
+
+    const afterScaleSeats = await request<{ seats: Array<{ id: number; seat_identifier: string }> }>(
+      '/seats', { token: adminToken }
+    );
+    expectStatus(afterScaleSeats, 200, 'list seats after scale-up');
+    const addedSeatOne = afterScaleSeats.body.seats.find((s) => s.seat_identifier === `C${originalSeatCount + 1}`);
+    const addedSeatTwo = afterScaleSeats.body.seats.find((s) => s.seat_identifier === `C${originalSeatCount + 2}`);
+    assert(addedSeatOne && addedSeatTwo, 'sequentially scaled cubicles were not created');
+
+    const capacitySlot = await findAvailableSlot(1);
+    const bookingOnNewSeat = await createBooking(studentA.token, addedSeatOne.id, dailyPlan.id, capacitySlot.date);
+    expectStatus(bookingOnNewSeat, 201, 'book newly added cubicle');
+
+    const scaledDown = await request<{
+      previous_count: number;
+      current_count: number;
+      added: number;
+      removed: number;
+      warning: string | null;
+    }>('/seats/capacity', {
+      method: 'POST', token: adminToken, body: { target_count: originalSeatCount },
+    });
+    expectStatus(scaledDown, 200, 'scale down stops cleanly at booked cubicle');
+    assert(
+      scaledDown.body.removed === 1 &&
+      scaledDown.body.current_count === originalSeatCount + 1 &&
+      typeof scaledDown.body.warning === 'string' &&
+      scaledDown.body.warning.includes(addedSeatOne.seat_identifier),
+      'scale-down should remove unused highest cubicle and stop with warning at booked cubicle'
+    );
+
+    // Remove the temporary smoke booking on the added cubicle so cleanup can restore original capacity cleanly.
+    const capSubId = bookingOnNewSeat.body.subscription.id;
+    await pool.query('DELETE FROM seat_allocations WHERE subscription_id = ?', [capSubId]);
+    await pool.query('DELETE FROM subscriptions WHERE id = ?', [capSubId]);
+    const idxToRemove = subscriptionIds.indexOf(capSubId);
+    if (idxToRemove !== -1) subscriptionIds.splice(idxToRemove, 1);
+
+    const restoredCapacity = await request<{ current_count: number; removed: number; warning: string | null }>(
+      '/seats/capacity',
+      { method: 'POST', token: adminToken, body: { target_count: originalSeatCount } }
+    );
+    expectStatus(restoredCapacity, 200, 'restore original cubicle capacity');
+    assert(
+      restoredCapacity.body.current_count === originalSeatCount && restoredCapacity.body.warning === null,
+      'failed to restore original cubicle capacity'
+    );
+
+    console.log('✅ Smoke checks passed: seed data, password recovery, booking RBAC, student shift collisions, closure extensions and refunds, wallet deductions, reassignment, seat operations, capacity scaling, pagination, maintenance, and notices.');
   } catch (error) {
     activeError = error;
   } finally {

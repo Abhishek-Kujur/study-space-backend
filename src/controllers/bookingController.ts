@@ -317,6 +317,7 @@ export const getMyBookings = async (
 
 // ─────────────────────────────────────────────────────────────
 // GET /api/bookings  — Protected: manager/admin
+// Supports optional pagination (?page=1&limit=50&search=) alongside filters
 // ─────────────────────────────────────────────────────────────
 export const getAllBookings = async (
   req: Request,
@@ -324,7 +325,7 @@ export const getAllBookings = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { payment_status, shift, seat_id, user_id } = req.query;
+    const { payment_status, shift, seat_id, user_id, search, page, limit } = req.query;
 
     const filters: string[] = [];
     const params:  unknown[] = [];
@@ -346,10 +347,23 @@ export const getAllBookings = async (
       params.push(Number(user_id));
     }
 
-    const whereClause = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    const searchTerm = typeof search === 'string' ? search.trim() : '';
+    if (searchTerm) {
+      filters.push('(u.name LIKE ? OR u.email LIKE ? OR s.seat_identifier LIKE ? OR pp.name LIKE ?)');
+      const pattern = `%${searchTerm}%`;
+      params.push(pattern, pattern, pattern, pattern);
+    }
 
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT
+    const whereClause = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    const baseJoins = `
+       FROM subscriptions sub
+       JOIN users         u  ON u.id  = sub.user_id
+       JOIN seats         s  ON s.id  = sub.seat_id
+       JOIN pricing_plans pp ON pp.id = sub.pricing_plan_id
+       ${whereClause}`;
+
+    const selectColumns = `
+       SELECT
          sub.id,
          sub.start_date,
          sub.end_date,
@@ -365,14 +379,51 @@ export const getAllBookings = async (
          pp.id             AS pricing_plan_id,
          pp.name           AS plan_name,
          pp.duration_type,
-         pp.price
-       FROM subscriptions sub
-       JOIN users         u  ON u.id  = sub.user_id
-       JOIN seats         s  ON s.id  = sub.seat_id
-       JOIN pricing_plans pp ON pp.id = sub.pricing_plan_id
-       ${whereClause}
-       ORDER BY sub.created_at DESC`,
-      params
+         pp.price`;
+
+    const hasPage = page !== undefined && String(page).trim() !== '';
+
+    if (hasPage) {
+      const pageNum = Math.max(1, Number.parseInt(String(page), 10) || 1);
+      const limitNum = Math.min(200, Math.max(1, Number.parseInt(String(limit ?? 50), 10) || 50));
+      const offset = (pageNum - 1) * limitNum;
+
+      const [[countRow]] = await pool.query<(RowDataPacket & { total: number })[]>(
+        `SELECT COUNT(*) AS total ${baseJoins}`,
+        params
+      );
+      const total = Number(countRow?.total ?? 0);
+
+      const [rows] = await pool.query<RowDataPacket[]>(
+        `${selectColumns}
+         ${baseJoins}
+         ORDER BY sub.created_at DESC, sub.id DESC
+         LIMIT ? OFFSET ?`,
+        [...params, limitNum, offset]
+      );
+
+      res.status(200).json({
+        data: rows,
+        pagination: {
+          page: pageNum,
+          limit: limitNum,
+          total,
+          totalPages: Math.ceil(total / limitNum),
+        },
+      });
+      return;
+    }
+
+    const hasLimit = limit !== undefined && String(limit).trim() !== '';
+    const limitNum = hasLimit
+      ? Math.min(200, Math.max(1, Number.parseInt(String(limit), 10) || 50))
+      : null;
+
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `${selectColumns}
+       ${baseJoins}
+       ORDER BY sub.created_at DESC, sub.id DESC${limitNum !== null ? ' LIMIT ?' : ''}`,
+      limitNum !== null ? [...params, limitNum] : params
     );
 
     res.status(200).json({
