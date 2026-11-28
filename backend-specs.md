@@ -1,7 +1,7 @@
 # Library Management System — Backend & Database Specifications (`backend-specs.md`)
 
 ## 1. Backend Overview & Tech Stack
-REST API and transactional booking engine (`study-space-backend`) for a 20-cubicle (`C1`–`C20`) study space library, built with strict zero-ORM and native validation boundaries.
+REST API and transactional booking engine (`study-space-backend`) for a study space library with dynamically scalable cubicles (default seeded `C1`–`C20`, admin-adjustable from `1` to `500`), built with strict zero-ORM and native validation boundaries.
 
 - **Runtime & Framework:** Node.js, Express.js, TypeScript (executed via `tsx` — **never** `ts-node-dev`).
 - **Database & Driver:** MySQL (`library_management`) using `mysql2/promise` with raw parameterized SQL queries and ACID transactions.
@@ -45,6 +45,7 @@ Every protected route runs `authenticate`, which verifies the JWT and immediatel
 | **Mark Library Closures (Auto-Refund)** | **No (403)** | Yes | Yes |
 | **Approve / Reject Refund Payouts** | **No (403)** | Yes | Yes |
 | **Toggle Seat `is_operational` & Reassign** | **No (403)** | Yes | Yes |
+| **Manage Cubicle Capacity (`POST /api/seats/capacity`)** | **No (403)** | **No (403)** | Yes |
 | **Publish / Delete Notices (Global/Tagged)** | **No (403)** | Yes | Yes |
 | **Resolve Maintenance Requests** | **No (403)** | Yes | Yes |
 | **Edit Pricing Plans & Shift Timings** | **No (403)** | **No (403)** | Yes |
@@ -89,7 +90,7 @@ Managed via idempotent scripts (`npm run db:init`, `npm run db:migrate`, `npm ru
 
 3. **`seats`**
    - `id` (`INT, PK, AUTO_INCREMENT`)
-   - `seat_number` (`VARCHAR(10), UNIQUE`) — `C1` through `C20`
+   - `seat_identifier` (`VARCHAR(10), UNIQUE`, aliased as `seat_number`) — sequentially generated `C1` through `CN` (default seeded `C1`–`C20`, scalable up to `500`)
    - `is_operational` (`BOOLEAN DEFAULT TRUE`)
 
 4. **`subscriptions`**
@@ -149,6 +150,14 @@ Managed via idempotent scripts (`npm run db:init`, `npm run db:migrate`, `npm ru
     - `issue_description` (`TEXT`)
     - `status` (`ENUM('open', 'resolved') DEFAULT 'open'`)
     - `created_at` (`TIMESTAMP`)
+
+### Scaling Indexes (`src/scripts/migrate.ts`)
+`npm run db:migrate` inspects `information_schema.STATISTICS` and idempotently adds these InnoDB composite and full-text indexes if missing:
+- `idx_allocations_date_seat_shift` on `seat_allocations(allocation_date, seat_id, shift)` — narrows date/cubicle/shift range scans and `FOR UPDATE` locking.
+- `idx_subscriptions_user_dates` on `subscriptions(user_id, start_date, end_date)` — accelerates student subscription timelines and history queries.
+- `idx_subscriptions_created_at` on `subscriptions(created_at)` — eliminates table scan + filesort on paginated `GET /api/bookings` ordered newest-first.
+- `idx_users_role_deleted_created` on `users(role, deleted_at, created_at)` — accelerates paginated student/staff directory queries sorted by creation time.
+- `FULLTEXT INDEX ft_users_name_email` on `users(name, email)` — accelerates student directory and notice recipient searches via `MATCH ... AGAINST (... IN BOOLEAN MODE)`.
 
 ---
 
@@ -214,3 +223,21 @@ A closure recorded **after** a booking is created uses the automatic wallet cred
 - **Password recovery (`POST /api/auth/forgot-password`):** For a matching account, replace prior reset tokens in one transaction and insert a new token with a 15-minute database expiry. The endpoint returns the same generic `200 OK` for all requests.
 - **Delivery:** Production uses Node's built-in `fetch` to send through Resend. Configure `NODE_ENV=production`, `FRONTEND_URL` as the public HTTPS frontend URL, `RESEND_API_KEY`, and `EMAIL_FROM` from a verified sending domain. The URL defaults to `http://localhost:3000` locally. The sender fallback is Resend's test address `onboarding@resend.dev`. Development logs the link to the backend console. Production logs delivery failures without including the link.
 - **Password reset (`POST /api/auth/reset-password`):** The database checks `expires_at > NOW()`. The password update and token deletion commit together so a link can be redeemed only once.
+
+### G. Server-Side Pagination, Numeric Seat Ordering & Dynamic Cubicle Capacity
+- **Paginated & Searchable Users (`GET /api/users`):**
+  - Accepts optional `?role=student|staff|manager|admin`, `?status=active|inactive|blacklisted`, `?search=`, `?page=`, and `?limit=` (default `50`, max `200`).
+  - Search strategy: sanitizes `BOOLEAN MODE` operators (`[+\-><()~*"@]`); when alphanumeric tokens with length `>= 3` are present, executes `MATCH(name, email) AGAINST (? IN BOOLEAN MODE)` with `+token*` prefix terms alongside prefix `email LIKE ?` (`${trimmed}%`); for shorter 1–2 character queries, uses prefix `(name LIKE ? OR email LIKE ?)` (`${trimmed}%`) to avoid full-table wildcard scans.
+  - When `page` is provided, returns `{ data, pagination: { page, limit, total, totalPages } }`.
+  - When `page` is omitted, preserves the backwards-compatible `{ users }` array response (and honors optional `limit` for lightweight async autocomplete lookups).
+- **Paginated & Searchable Bookings (`GET /api/bookings`):**
+  - Supports optional `?page=&limit=&search=` alongside `payment_status`, `shift`, `seat_id`, and `user_id` (`search` matches user name/email, cubicle identifier, or plan name).
+  - When `page` is provided, returns `{ data, pagination: { page, limit, total, totalPages } }`; when omitted, preserves `{ count, bookings }`.
+- **Natural Numeric Seat Ordering (`GET /api/seats` & `GET /api/seats/availability`):**
+  - Orders seats numerically by `CAST(SUBSTRING(seat_identifier, 2) AS UNSIGNED) ASC` so multi-digit cubicles sort naturally (`C1`, `C2`, ..., `C10`, ...).
+- **Dynamic Cubicle Capacity Control (`POST /api/seats/capacity`):**
+  - Protected by `authenticate` and `authorizeRoles('admin')`; validates integer `target_count` between `1` and `500` (`422` otherwise).
+  - Inside an ACID transaction (`FOR UPDATE` on `seats`):
+    - **Scale Up (`target_count > previous_count`):** Bulk-inserts sequential operational cubicles (`C{current + 1}` through `C{target_count}`).
+    - **Scale Down (`target_count < previous_count`):** Iterates from the highest cubicle number down to `target_count + 1`. Checks `seat_allocations`, `subscriptions`, and `maintenance_requests`; deletes unused cubicles and stops immediately if any existing booking or maintenance history is found, returning a clear `warning` identifying the blocking cubicle.
+  - Returns `{ previous_count, current_count, added, removed, warning }`.

@@ -7,6 +7,7 @@
     "db:migrate": "tsx src/scripts/migrate.ts",
     "db:seed": "tsx src/scripts/seed.ts",
     "db:seed-demo": "tsx src/scripts/seed-demo.ts",
+    "db:seed-scale": "tsx src/scripts/seed-scale.ts",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",

@@ -1,5 +1,5 @@
 // backend/src/scripts/migrate.ts
-// Idempotent migration: creates new tables and adds missing columns.
+// Idempotent migration: creates new tables, adds missing columns, and creates composite indexes.
 // Run with: npm run db:migrate
 
 import mysql from 'mysql2/promise';
@@ -102,7 +102,58 @@ async function run() {
   }
   console.log('✅ ALTER TABLE columns verified.');
 
-  console.log('✅ Migration complete – all Phase 1 tables and columns are present.');
+  // Add composite & full-text scaling indexes idempotently via information_schema.STATISTICS.
+  const scalingIndexes: Array<{
+    table: string;
+    name: string;
+    columns: string;
+    indexType?: 'INDEX' | 'FULLTEXT INDEX';
+  }> = [
+    {
+      table: 'seat_allocations',
+      name: 'idx_allocations_date_seat_shift',
+      columns: '`allocation_date`, `seat_id`, `shift`',
+    },
+    {
+      table: 'subscriptions',
+      name: 'idx_subscriptions_user_dates',
+      columns: '`user_id`, `start_date`, `end_date`',
+    },
+    {
+      table: 'subscriptions',
+      name: 'idx_subscriptions_created_at',
+      columns: '`created_at`',
+    },
+    {
+      table: 'users',
+      name: 'idx_users_role_deleted_created',
+      columns: '`role`, `deleted_at`, `created_at`',
+    },
+    {
+      table: 'users',
+      name: 'ft_users_name_email',
+      columns: '`name`, `email`',
+      indexType: 'FULLTEXT INDEX',
+    },
+  ];
+
+  for (const idx of scalingIndexes) {
+    const [existing] = await connection.query<RowDataPacket[]>(
+      `SELECT INDEX_NAME FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?
+       LIMIT 1`,
+      [idx.table, idx.name]
+    );
+    if (existing.length === 0) {
+      const keyword = idx.indexType ?? 'INDEX';
+      await connection.query(
+        `ALTER TABLE \`${idx.table}\` ADD ${keyword} \`${idx.name}\` (${idx.columns})`
+      );
+    }
+  }
+  console.log('✅ Scaling indexes verified.');
+
+  console.log('✅ Migration complete – all tables, columns, and scaling indexes are present.');
   await connection.end();
 }
 

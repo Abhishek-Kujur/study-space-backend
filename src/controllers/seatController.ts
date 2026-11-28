@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { RowDataPacket } from 'mysql2/promise';
+import { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { isValidDate } from '../utils/dateHelpers';
 import { calculateBookingSchedule, isDuration, type Duration } from '../utils/bookingSchedule';
 import pool from '../db';
@@ -93,7 +93,7 @@ export const getAvailableSeats = async (
              AND sa.allocation_date ${hasTier ? 'IN (?)' : 'BETWEEN ? AND ?'}
              AND sa.shift          IN (?)
          )
-       ORDER BY s.seat_identifier`,
+       ORDER BY CAST(SUBSTRING(s.seat_identifier, 2) AS UNSIGNED) ASC`,
       schedule ? [schedule.allocationDates, blockedShifts] : [start_date, endStr, blockedShifts]
     );
 
@@ -146,7 +146,7 @@ export const listAllSeats = async (
         AND (? = 'all' OR sa.shift = ?)
        LEFT JOIN subscriptions sub ON sub.id = sa.subscription_id
        LEFT JOIN users u ON u.id = sub.user_id
-       ORDER BY CAST(SUBSTRING(s.seat_identifier, 2) AS UNSIGNED), sa.shift`,
+       ORDER BY CAST(SUBSTRING(s.seat_identifier, 2) AS UNSIGNED) ASC, sa.shift ASC`,
       [date, shift, shift]
     );
     const byId = new Map<number, {
@@ -226,5 +226,115 @@ export const toggleOperational = async (
     res.json({ message: `Seat is now ${is_operational ? 'operational' : 'non-operational'}.` });
   } catch (err) {
     next(err);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// POST /api/seats/capacity  — Admin only
+// Dynamically scales sequential cubicles C1..CN (1..500)
+// ─────────────────────────────────────────────────────────────
+export const updateSeatCapacity = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  let conn: PoolConnection | undefined;
+  let transactionOpen = false;
+
+  try {
+    const targetCount = req.body?.target_count;
+    if (!Number.isInteger(targetCount) || targetCount < 1 || targetCount > 500) {
+      res.status(422).json({ error: 'target_count must be an integer between 1 and 500.' });
+      return;
+    }
+
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+    transactionOpen = true;
+
+    const [existingSeats] = await conn.query<(RowDataPacket & {
+      id: number;
+      seat_identifier: string;
+      seat_num: number;
+    })[]>(
+      `SELECT id, seat_identifier, CAST(SUBSTRING(seat_identifier, 2) AS UNSIGNED) AS seat_num
+       FROM seats
+       ORDER BY seat_num ASC
+       FOR UPDATE`
+    );
+
+    const previousCount = existingSeats.length;
+    let added = 0;
+    let removed = 0;
+    let warning: string | null = null;
+
+    if (targetCount > previousCount) {
+      const startNum = existingSeats.length > 0
+        ? Math.max(previousCount, existingSeats[existingSeats.length - 1].seat_num) + 1
+        : 1;
+      const toInsert: Array<[string, boolean]> = [];
+      for (let num = startNum; toInsert.length < targetCount - previousCount; num++) {
+        toInsert.push([`C${num}`, true]);
+      }
+      if (toInsert.length > 0) {
+        await conn.query(
+          'INSERT INTO seats (seat_identifier, is_operational) VALUES ?',
+          [toInsert]
+        );
+        added = toInsert.length;
+      }
+    } else if (targetCount < previousCount) {
+      for (let i = existingSeats.length - 1; i >= 0; i--) {
+        const seat = existingSeats[i];
+        if (seat.seat_num <= targetCount) {
+          break;
+        }
+
+        const [allocRows] = await conn.query<RowDataPacket[]>(
+          'SELECT 1 FROM seat_allocations WHERE seat_id = ? LIMIT 1',
+          [seat.id]
+        );
+        const [subRows] = await conn.query<RowDataPacket[]>(
+          'SELECT 1 FROM subscriptions WHERE seat_id = ? LIMIT 1',
+          [seat.id]
+        );
+        if (allocRows.length > 0 || subRows.length > 0) {
+          warning = `Cannot remove ${seat.seat_identifier} because historical or active bookings exist. Capacity reduction stopped at ${previousCount - removed} cubicles.`;
+          break;
+        }
+
+        const [maintRows] = await conn.query<RowDataPacket[]>(
+          'SELECT 1 FROM maintenance_requests WHERE seat_id = ? LIMIT 1',
+          [seat.id]
+        );
+        if (maintRows.length > 0) {
+          warning = `Cannot remove ${seat.seat_identifier} because maintenance history exists. Capacity reduction stopped at ${previousCount - removed} cubicles.`;
+          break;
+        }
+
+        await conn.query('DELETE FROM seats WHERE id = ?', [seat.id]);
+        removed += 1;
+      }
+    }
+
+    await conn.commit();
+    transactionOpen = false;
+
+    const currentCount = previousCount + added - removed;
+    res.status(200).json({
+      previous_count: previousCount,
+      current_count: currentCount,
+      added,
+      removed,
+      warning,
+    });
+  } catch (err) {
+    next(err);
+  } finally {
+    try {
+      if (transactionOpen) await conn?.rollback();
+    } finally {
+      conn?.release();
+    }
   }
 };

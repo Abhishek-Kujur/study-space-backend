@@ -3,10 +3,10 @@ import { Request, Response, NextFunction } from 'express';
 import pool from '../db';
 import { RowDataPacket } from 'mysql2/promise';
 
-// GET /api/users — Admin: list all users (excluding soft-deleted)
+// GET /api/users — Admin/Manager: list users (supports optional pagination, search, status & role filters)
 export const listUsers = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { role, status } = req.query;
+    const { role, status, search, page, limit } = req.query;
     const filters: string[] = ['deleted_at IS NULL'];
     const params: any[] = [];
 
@@ -21,11 +21,69 @@ export const listUsers = async (req: Request, res: Response, next: NextFunction)
       params.push(status);
     }
 
+    const searchTerm = typeof search === 'string' ? search.trim() : '';
+    if (searchTerm) {
+      const sanitized = searchTerm.replace(/[+\-><()~*"@]+/g, ' ').trim();
+      const tokens = sanitized
+        .split(/\s+/)
+        .map((t) => t.replace(/[^a-zA-Z0-9]/g, ''))
+        .filter((t) => t.length >= 3);
+
+      if (tokens.length > 0) {
+        const booleanQuery = tokens.map((t) => `+${t}*`).join(' ');
+        filters.push('(MATCH(name, email) AGAINST (? IN BOOLEAN MODE) OR email LIKE ?)');
+        params.push(booleanQuery, `${searchTerm}%`);
+      } else {
+        const prefix = `${searchTerm}%`;
+        filters.push('(name LIKE ? OR email LIKE ?)');
+        params.push(prefix, prefix);
+      }
+    }
+
+    const whereSql = filters.join(' AND ');
+    const hasPage = page !== undefined && String(page).trim() !== '';
+
+    if (hasPage) {
+      const pageNum = Math.max(1, Number.parseInt(String(page), 10) || 1);
+      const limitNum = Math.min(200, Math.max(1, Number.parseInt(String(limit ?? 50), 10) || 50));
+      const offset = (pageNum - 1) * limitNum;
+
+      const [[countRow]] = await pool.query<(RowDataPacket & { total: number })[]>(
+        `SELECT COUNT(*) AS total FROM users WHERE ${whereSql}`,
+        params
+      );
+      const total = Number(countRow?.total ?? 0);
+
+      const [rows] = await pool.query<RowDataPacket[]>(
+        `SELECT id, name, email, role, status, credit_balance, created_at, updated_at
+         FROM users WHERE ${whereSql}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ? OFFSET ?`,
+        [...params, limitNum, offset]
+      );
+
+      res.json({
+        data: rows,
+        pagination: {
+          page: pageNum,
+          limit: limitNum,
+          total,
+          totalPages: Math.ceil(total / limitNum),
+        },
+      });
+      return;
+    }
+
+    const hasLimit = limit !== undefined && String(limit).trim() !== '';
+    const limitNum = hasLimit
+      ? Math.min(200, Math.max(1, Number.parseInt(String(limit), 10) || 50))
+      : null;
+
     const [rows] = await pool.query<RowDataPacket[]>(
       `SELECT id, name, email, role, status, credit_balance, created_at, updated_at
-       FROM users WHERE ${filters.join(' AND ')}
-       ORDER BY created_at DESC`,
-      params
+       FROM users WHERE ${whereSql}
+       ORDER BY created_at DESC, id DESC${limitNum !== null ? ' LIMIT ?' : ''}`,
+      limitNum !== null ? [...params, limitNum] : params
     );
     res.json({ users: rows });
   } catch (err) {
