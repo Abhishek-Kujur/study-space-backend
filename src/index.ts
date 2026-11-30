@@ -16,6 +16,10 @@ import noticesRouter    from './routes/notices';
 const app: Application = express();
 const PORT = process.env.PORT || 5000;
 
+if (process.env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
+
 // A blank allowlist defaults to the frontend in development and stays empty in production.
 const configuredOrigins = (process.env.CORS_ORIGIN ?? '').split(',')
   .map((origin) => origin.trim().replace(/\/$/, ''))

@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS `pricing_plans` (
   `duration_type` ENUM('daily', 'weekly', 'monthly') NOT NULL,
   `shift_type`    ENUM('full', 'first_half', 'second_half') NOT NULL,
   `price`         DECIMAL(10, 2)     NOT NULL,
+  `start_time`    VARCHAR(20)        NULL,
+  `end_time`      VARCHAR(20)        NULL,
   `is_active`     BOOLEAN            NOT NULL DEFAULT TRUE,
   `created_at`    TIMESTAMP          NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at`    TIMESTAMP          NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -70,15 +72,15 @@ CREATE TABLE IF NOT EXISTS `pricing_plans` (
   KEY `idx_pricing_plans_active` (`is_active`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Seed: pricing plans
-INSERT IGNORE INTO `pricing_plans` (`name`, `duration_type`, `shift_type`, `price`) VALUES
-  ('Daily Full Day',          'daily',   'full',       180.00),
-  ('Weekly Full Day',         'weekly',  'full',       1050.00),
-  ('Weekly First Half',       'weekly',  'first_half', 550.00),
-  ('Weekly Second Half',      'weekly',  'second_half',550.00),
-  ('Monthly Full Day',        'monthly', 'full',       3500.00),
-  ('Monthly First Half',      'monthly', 'first_half', 1800.00),
-  ('Monthly Second Half',     'monthly', 'second_half',1800.00);
+-- Seed: pricing plans (baseline hours: Full 08:00 AM–08:00 PM, 1st Half 08:00 AM–02:00 PM, 2nd Half 02:00 PM–08:00 PM)
+INSERT IGNORE INTO `pricing_plans` (`name`, `duration_type`, `shift_type`, `price`, `start_time`, `end_time`) VALUES
+  ('Daily Full Day',          'daily',   'full',        180.00,  '08:00 AM', '08:00 PM'),
+  ('Weekly Full Day',         'weekly',  'full',        1050.00, '08:00 AM', '08:00 PM'),
+  ('Weekly First Half',       'weekly',  'first_half',  550.00,  '08:00 AM', '02:00 PM'),
+  ('Weekly Second Half',      'weekly',  'second_half', 550.00,  '02:00 PM', '08:00 PM'),
+  ('Monthly Full Day',        'monthly', 'full',        3500.00, '08:00 AM', '08:00 PM'),
+  ('Monthly First Half',      'monthly', 'first_half',  1800.00, '08:00 AM', '02:00 PM'),
+  ('Monthly Second Half',     'monthly', 'second_half', 1800.00, '02:00 PM', '08:00 PM');
 
 
 -- -------------------------------------------------------------
@@ -98,6 +100,7 @@ CREATE TABLE IF NOT EXISTS `subscriptions` (
 
   PRIMARY KEY (`id`),
   KEY `idx_sub_user_id`         (`user_id`),
+  KEY `idx_sub_user_dates`      (`user_id`, `start_date`, `end_date`),
   KEY `idx_sub_seat_id`         (`seat_id`),
   KEY `idx_sub_pricing_plan_id` (`pricing_plan_id`),
   KEY `idx_sub_dates`           (`start_date`, `end_date`),
@@ -140,6 +143,8 @@ CREATE TABLE IF NOT EXISTS `seat_allocations` (
   PRIMARY KEY (`id`),
   -- The collision-prevention constraint:
   UNIQUE KEY `uq_seat_date_shift` (`seat_id`, `allocation_date`, `shift`),
+  KEY `idx_alloc_seat_date_shift`   (`seat_id`, `allocation_date`, `shift`),
+  KEY `idx_alloc_sub_date`          (`subscription_id`, `allocation_date`),
   KEY `idx_alloc_subscription_id`   (`subscription_id`),
   KEY `idx_alloc_date`              (`allocation_date`),
 

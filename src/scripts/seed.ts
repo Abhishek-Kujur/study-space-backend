@@ -43,12 +43,12 @@ async function run() {
   );
   console.log('✅ Seats C1-C20 seeded.');
 
-  // 3. Seed pricing plans with start_time and end_time
+  // 3. Seed pricing plans with start_time and end_time (INSERT IGNORE preserves admin edits)
   const plans = [
     { name: 'Daily — Full Day',       duration_type: 'daily',   shift_type: 'full',        price: 180.00,  start_time: '08:00 AM', end_time: '08:00 PM' },
     { name: 'Weekly — Full Day',      duration_type: 'weekly',  shift_type: 'full',        price: 1050.00, start_time: '08:00 AM', end_time: '08:00 PM' },
     { name: 'Weekly — First Half',    duration_type: 'weekly',  shift_type: 'first_half',  price: 550.00,  start_time: '08:00 AM', end_time: '02:00 PM' },
-    { name: 'Weekly — Second Half',   duration_type: 'weekly',  shift_type: 'second_half', price: 550.00,  start_time: '02:00 PM', end_time: '10:00 PM' },
+    { name: 'Weekly — Second Half',   duration_type: 'weekly',  shift_type: 'second_half', price: 550.00,  start_time: '02:00 PM', end_time: '08:00 PM' },
     { name: 'Monthly — Full Day',     duration_type: 'monthly', shift_type: 'full',        price: 3500.00, start_time: '08:00 AM', end_time: '08:00 PM' },
     { name: 'Monthly — First Half',   duration_type: 'monthly', shift_type: 'first_half',  price: 1800.00, start_time: '08:00 AM', end_time: '02:00 PM' },
     { name: 'Monthly — Second Half',  duration_type: 'monthly', shift_type: 'second_half', price: 1800.00, start_time: '02:00 PM', end_time: '08:00 PM' },
@@ -56,13 +56,8 @@ async function run() {
 
   for (const p of plans) {
     await connection.query(
-      `INSERT INTO pricing_plans (name, duration_type, shift_type, price, start_time, end_time)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         name = VALUES(name),
-         price = VALUES(price),
-         start_time = VALUES(start_time),
-         end_time = VALUES(end_time)`,
+      `INSERT IGNORE INTO pricing_plans (name, duration_type, shift_type, price, start_time, end_time)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       [p.name, p.duration_type, p.shift_type, p.price, p.start_time, p.end_time]
     );
   }
