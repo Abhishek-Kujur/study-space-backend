@@ -9,13 +9,14 @@ import {
   changePassword,
 } from '../controllers/authController';
 import { authenticate, authorizeRoles } from '../middleware/auth';
+import { loginRateLimiter, forgotPasswordRateLimiter } from '../middleware/rateLimiter';
 
 const router = Router();
 
 // Public routes
 router.post('/register', register);
-router.post('/login', login);
-router.post('/forgot-password', forgotPassword);
+router.post('/login', loginRateLimiter, login);
+router.post('/forgot-password', forgotPasswordRateLimiter, forgotPassword);
 router.post('/reset-password', resetPassword);
 
 // Protected: any authenticated user

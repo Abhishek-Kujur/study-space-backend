@@ -102,6 +102,27 @@ async function run() {
   }
   console.log('✅ ALTER TABLE columns verified.');
 
+  // One-time idempotent normalization: align legacy second_half 22:00:00 / 10:00 PM rows with 08:00 PM (20:00:00)
+  await connection.query(
+    `UPDATE pricing_plans
+     SET end_time = '20:00:00'
+     WHERE shift_type = 'second_half' AND end_time = '22:00:00'`
+  );
+  await connection.query(
+    `UPDATE pricing_plans
+     SET end_time = '08:00 PM'
+     WHERE shift_type = 'second_half' AND end_time = '10:00 PM'`
+  );
+  // Fill only NULL start/end times on legacy rows without overwriting manual Admin edits
+  await connection.query(
+    `UPDATE pricing_plans
+     SET
+       start_time = COALESCE(start_time, CASE shift_type WHEN 'second_half' THEN '02:00 PM' ELSE '08:00 AM' END),
+       end_time   = COALESCE(end_time, CASE shift_type WHEN 'first_half' THEN '02:00 PM' ELSE '08:00 PM' END)
+     WHERE start_time IS NULL OR end_time IS NULL`
+  );
+  console.log('✅ Shift timing normalization verified.');
+
   // Add composite & full-text scaling indexes idempotently via information_schema.STATISTICS.
   const scalingIndexes: Array<{
     table: string;
@@ -111,8 +132,23 @@ async function run() {
   }> = [
     {
       table: 'seat_allocations',
+      name: 'idx_alloc_seat_date_shift',
+      columns: '`seat_id`, `allocation_date`, `shift`',
+    },
+    {
+      table: 'seat_allocations',
+      name: 'idx_alloc_sub_date',
+      columns: '`subscription_id`, `allocation_date`',
+    },
+    {
+      table: 'seat_allocations',
       name: 'idx_allocations_date_seat_shift',
       columns: '`allocation_date`, `seat_id`, `shift`',
+    },
+    {
+      table: 'subscriptions',
+      name: 'idx_sub_user_dates',
+      columns: '`user_id`, `start_date`, `end_date`',
     },
     {
       table: 'subscriptions',
@@ -145,10 +181,15 @@ async function run() {
       [idx.table, idx.name]
     );
     if (existing.length === 0) {
-      const keyword = idx.indexType ?? 'INDEX';
-      await connection.query(
-        `ALTER TABLE \`${idx.table}\` ADD ${keyword} \`${idx.name}\` (${idx.columns})`
-      );
+      if (idx.indexType === 'FULLTEXT INDEX') {
+        await connection.query(
+          `CREATE FULLTEXT INDEX \`${idx.name}\` ON \`${idx.table}\` (${idx.columns})`
+        );
+      } else {
+        await connection.query(
+          `CREATE INDEX \`${idx.name}\` ON \`${idx.table}\` (${idx.columns})`
+        );
+      }
     }
   }
   console.log('✅ Scaling indexes verified.');

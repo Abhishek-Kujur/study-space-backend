@@ -4,6 +4,9 @@
 REST API and transactional booking engine (`study-space-backend`) for a study space library with dynamically scalable cubicles (default seeded `C1`–`C20`, admin-adjustable from `1` to `500`), built with strict zero-ORM and native validation boundaries.
 
 - **Runtime & Framework:** Node.js, Express.js, TypeScript (executed via `tsx` — **never** `ts-node-dev`).
+- **Repositories:**
+  - **Backend Repository:** [study-space-backend](https://github.com/Abhishek-Kujur/study-space-backend) (`https://github.com/Abhishek-Kujur/study-space-backend`)
+  - **Frontend Repository:** [study-space-frontend](https://github.com/Abhishek-Kujur/study-space-frontend) (`https://github.com/Abhishek-Kujur/study-space-frontend`)
 - **Database & Driver:** MySQL (`library_management`) using `mysql2/promise` with raw parameterized SQL queries and ACID transactions.
 - **Security & Auth:** `jsonwebtoken` (JWT Bearer authentication) and `bcrypt` (password hashing).
 - **Strict Dependency Constraints:**
@@ -21,11 +24,15 @@ REST API and transactional booking engine (`study-space-backend`) for a study sp
 
 ## 2. Role-Based Access Control (RBAC) & Middleware Security
 
-### Live Middleware Revocation (`src/middleware/auth.ts`)
+### Live Middleware Revocation & Rate Limiting (`src/middleware/auth.ts`, `src/middleware/rateLimiter.ts`)
 Every protected route runs `authenticate`, which verifies the JWT and immediately queries MySQL (`SELECT id, role, status, deleted_at FROM users WHERE id = ?`):
 - Rejects requests with `403 Forbidden` if `status === 'blacklisted'` or `deleted_at IS NOT NULL` (instant revocation without waiting for JWT expiration).
 - `authorizeRoles(...roles)` enforces role-level access control per endpoint.
 - Self-action guards prevent any `admin` or `manager` from blacklisting or soft-deleting their own account (`targetId === req.user.id` returns `400 Bad Request`).
+- **In-Memory Sliding-Window Rate Limiting (`rateLimiter.ts`):** Zero-dependency limiter with periodic `.unref()` bucket cleanup protects public auth endpoints and returns `429 Too Many Requests` with JSON `{ message }` and `Retry-After` header:
+  - `POST /api/auth/login`: max `10` requests per `15` minutes per client IP.
+  - `POST /api/auth/forgot-password`: max `3` requests per `15` minutes per client IP and per normalized email (protecting Resend's 100 emails/day free tier).
+  - Production sets `app.set('trust proxy', 1)` so `req.ip` resolves behind Render's proxy.
 
 ### RBAC Permission Matrix
 
@@ -71,18 +78,18 @@ Managed via idempotent scripts (`npm run db:init`, `npm run db:migrate`, `npm ru
    - `id` (`INT, PK, AUTO_INCREMENT`)
    - `name` (`VARCHAR(100)`) — e.g., `"Daily — Full Day"`, `"Monthly — First Half"`
    - `duration_type` (`ENUM('daily', 'weekly', 'monthly')`)
-   - `shift` (`ENUM('full', 'first_half', 'second_half')`)
+   - `shift_type` (`ENUM('full', 'first_half', 'second_half')`)
    - `price` (`DECIMAL(10, 2)`)
-   - `start_time` (`VARCHAR(20)`) — e.g., `'08:00 AM'` (or `'02:00 PM'` for Second Half)
-   - `end_time` (`VARCHAR(20)`) — e.g., `'08:00 PM'` (`'10:00 PM'` for Weekly Second Half; `'02:00 PM'` for First Half)
+   - `start_time` (`VARCHAR(20) NULL`) — `'08:00 AM'` (Full / 1st Half) or `'02:00 PM'` (2nd Half)
+   - `end_time` (`VARCHAR(20) NULL`) — `'08:00 PM'` (Full / 2nd Half) or `'02:00 PM'` (1st Half)
 
-   Seeded default schedule (`npm run db:seed`):
+   Seeded default schedule (`npm run db:seed`, using `INSERT IGNORE` so manual Admin edits are never overwritten):
 
    | Tier | Duration | Shift | Price (INR) | Start Time | End Time |
    | :--- | :--- | :--- | ---: | :--- | :--- |
    | **Daily — Full Day** | 1 Day | `full` | ₹180.00 | 08:00 AM | 08:00 PM |
    | **Weekly — First Half** | 7 Days | `first_half` | ₹550.00 | 08:00 AM | 02:00 PM |
-   | **Weekly — Second Half** | 7 Days | `second_half` | ₹550.00 | 02:00 PM | 10:00 PM |
+   | **Weekly — Second Half** | 7 Days | `second_half` | ₹550.00 | 02:00 PM | 08:00 PM |
    | **Weekly — Full Day** | 7 Days | `full` | ₹1,050.00 | 08:00 AM | 08:00 PM |
    | **Monthly — First Half** | 30 Days | `first_half` | ₹1,800.00 | 08:00 AM | 02:00 PM |
    | **Monthly — Second Half** | 30 Days | `second_half` | ₹1,800.00 | 02:00 PM | 08:00 PM |
@@ -151,10 +158,12 @@ Managed via idempotent scripts (`npm run db:init`, `npm run db:migrate`, `npm ru
     - `status` (`ENUM('open', 'resolved') DEFAULT 'open'`)
     - `created_at` (`TIMESTAMP`)
 
-### Scaling Indexes (`src/scripts/migrate.ts`)
-`npm run db:migrate` inspects `information_schema.STATISTICS` and idempotently adds these InnoDB composite and full-text indexes if missing:
-- `idx_allocations_date_seat_shift` on `seat_allocations(allocation_date, seat_id, shift)` — narrows date/cubicle/shift range scans and `FOR UPDATE` locking.
-- `idx_subscriptions_user_dates` on `subscriptions(user_id, start_date, end_date)` — accelerates student subscription timelines and history queries.
+### Scaling Indexes & Normalization (`schema.sql`, `src/scripts/migrate.ts`)
+`npm run db:migrate` idempotently normalizes any legacy `second_half` `end_time` rows (`'22:00:00'` -> `'20:00:00'` and `'10:00 PM'` -> `'08:00 PM'`), inspects `information_schema.STATISTICS`, and creates missing InnoDB composite and full-text indexes (`CREATE INDEX` / `CREATE FULLTEXT INDEX`):
+- `idx_alloc_seat_date_shift` on `seat_allocations(seat_id, allocation_date, shift)` (also in `schema.sql`) — optimizes seat-first collision checks and seat availability filters.
+- `idx_alloc_sub_date` on `seat_allocations(subscription_id, allocation_date)` (also in `schema.sql`) — accelerates remaining-date seat changes and reassignments.
+- `idx_allocations_date_seat_shift` on `seat_allocations(allocation_date, seat_id, shift)` — narrows date-first closure cleanup and range scans.
+- `idx_sub_user_dates` / `idx_subscriptions_user_dates` on `subscriptions(user_id, start_date, end_date)` (also in `schema.sql`) — accelerates student subscription timelines and history queries.
 - `idx_subscriptions_created_at` on `subscriptions(created_at)` — eliminates table scan + filesort on paginated `GET /api/bookings` ordered newest-first.
 - `idx_users_role_deleted_created` on `users(role, deleted_at, created_at)` — accelerates paginated student/staff directory queries sorted by creation time.
 - `FULLTEXT INDEX ft_users_name_email` on `users(name, email)` — accelerates student directory and notice recipient searches via `MATCH ... AGAINST (... IN BOOLEAN MODE)`.
