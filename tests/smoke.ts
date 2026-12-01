@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import pool from '../src/db';
+import { todayIST } from '../src/utils/dateHelpers';
 
 const baseUrl = process.env.SMOKE_BASE_URL || 'http://localhost:5000/api';
 const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1257,6 +1258,97 @@ async function main(): Promise<void> {
 			legacyShiftRows.length === 0,
 			'legacy 10:00 PM / 22:00:00 second_half shift timings still present in pricing_plans',
 		);
+
+		// Verify dynamic student active/inactive derivation from today's IST allocations + blacklisted override.
+		const istToday = todayIST();
+		const preTodayMe = await request<{ user: { status: string } }>('/auth/me', {
+			token: studentB.token,
+		});
+		expectStatus(preTodayMe, 200, 'studentB status before today booking');
+		assert(
+			preTodayMe.body.user.status === 'inactive',
+			`student with only future allocations should dynamically resolve to inactive, got ${preTodayMe.body.user.status}`,
+		);
+
+		const todayAvailability = await request<{
+			seats: Array<{ id: number; seat_identifier: string }>;
+		}>(
+			`/seats/availability?start_date=${istToday}&pricing_plan_id=${dailyPlan.id}`,
+		);
+		if (
+			todayAvailability.status === 200 &&
+			Array.isArray(todayAvailability.body.seats) &&
+			todayAvailability.body.seats.length > 0
+		) {
+			const todayBooking = await createBooking(
+				studentB.token,
+				todayAvailability.body.seats[0].id,
+				dailyPlan.id,
+				istToday,
+			);
+			expectStatus(todayBooking, 201, 'studentB books today daily pass');
+
+			const activeMe = await request<{ user: { status: string } }>(
+				'/auth/me',
+				{ token: studentB.token },
+			);
+			expectStatus(activeMe, 200, 'studentB /auth/me after today booking');
+			assert(
+				activeMe.body.user.status === 'active',
+				'student with completed today allocation must resolve to active in /auth/me',
+			);
+
+			const activeSearch = await request<{
+				users: Array<{ id: number; status: string }>;
+			}>(`/users?role=student&status=active&search=smoke-b-${suffix}`, {
+				token: adminToken,
+			});
+			expectStatus(activeSearch, 200, 'filter active students dynamically');
+			assert(
+				activeSearch.body.users.some(
+					(u) => u.id === studentB.id && u.status === 'active',
+				),
+				'GET /users?status=active did not include student with today allocation',
+			);
+
+			expectStatus(
+				await request(`/users/${studentB.id}/status`, {
+					method: 'PATCH',
+					token: adminToken,
+					body: { status: 'blacklisted' },
+				}),
+				200,
+				'blacklist student with today allocation',
+			);
+			const blacklistedDetail = await request<{ user: { status: string } }>(
+				`/users/${studentB.id}`,
+				{ token: adminToken },
+			);
+			expectStatus(blacklistedDetail, 200, 'get blacklisted student detail');
+			assert(
+				blacklistedDetail.body.user.status === 'blacklisted',
+				'blacklisted override must take precedence over today allocation',
+			);
+
+			expectStatus(
+				await request(`/users/${studentB.id}/status`, {
+					method: 'PATCH',
+					token: adminToken,
+					body: { status: 'inactive' },
+				}),
+				200,
+				'un-blacklist student with today allocation',
+			);
+			const restoredDetail = await request<{ user: { status: string } }>(
+				`/users/${studentB.id}`,
+				{ token: adminToken },
+			);
+			expectStatus(restoredDetail, 200, 'get un-blacklisted student detail');
+			assert(
+				restoredDetail.body.user.status === 'active',
+				'un-blacklisted student with today allocation should resolve to active',
+			);
+		}
 
 		// Verify login rate limiting (429 Too Many Requests + Retry-After + message JSON).
 		let loginRateLimitHit: ApiResponse | null = null;

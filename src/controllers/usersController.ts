@@ -2,23 +2,33 @@
 import { Request, Response, NextFunction } from 'express';
 import pool from '../db';
 import { RowDataPacket } from 'mysql2/promise';
+import { todayIST } from '../utils/dateHelpers';
+import {
+  buildEffectiveStatusFilter,
+  buildEffectiveUserStatusSql,
+  type UserStatus,
+} from '../utils/userStatus';
+
+const EFFECTIVE_STATUS_SQL = buildEffectiveUserStatusSql('u');
 
 // GET /api/users — Admin/Manager: list users (supports optional pagination, search, status & role filters)
 export const listUsers = async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const today = todayIST();
     const { role, status, search, page, limit } = req.query;
-    const filters: string[] = ['deleted_at IS NULL'];
+    const filters: string[] = ['u.deleted_at IS NULL'];
     const params: any[] = [];
 
     if (role === 'staff') {
-      filters.push("role IN ('manager', 'admin')");
+      filters.push("u.role IN ('manager', 'admin')");
     } else if (role && ['student', 'manager', 'admin'].includes(role as string)) {
-      filters.push('role = ?');
+      filters.push('u.role = ?');
       params.push(role);
     }
     if (status && ['active', 'inactive', 'blacklisted'].includes(status as string)) {
-      filters.push('status = ?');
-      params.push(status);
+      const statusFilter = buildEffectiveStatusFilter(status as UserStatus, today, 'u');
+      filters.push(statusFilter.sql);
+      params.push(...statusFilter.params);
     }
 
     const searchTerm = typeof search === 'string' ? search.trim() : '';
@@ -31,11 +41,11 @@ export const listUsers = async (req: Request, res: Response, next: NextFunction)
 
       if (tokens.length > 0) {
         const booleanQuery = tokens.map((t) => `+${t}*`).join(' ');
-        filters.push('(MATCH(name, email) AGAINST (? IN BOOLEAN MODE) OR email LIKE ?)');
+        filters.push('(MATCH(u.name, u.email) AGAINST (? IN BOOLEAN MODE) OR u.email LIKE ?)');
         params.push(booleanQuery, `${searchTerm}%`);
       } else {
         const prefix = `${searchTerm}%`;
-        filters.push('(name LIKE ? OR email LIKE ?)');
+        filters.push('(u.name LIKE ? OR u.email LIKE ?)');
         params.push(prefix, prefix);
       }
     }
@@ -49,17 +59,18 @@ export const listUsers = async (req: Request, res: Response, next: NextFunction)
       const offset = (pageNum - 1) * limitNum;
 
       const [[countRow]] = await pool.query<(RowDataPacket & { total: number })[]>(
-        `SELECT COUNT(*) AS total FROM users WHERE ${whereSql}`,
+        `SELECT COUNT(*) AS total FROM users u WHERE ${whereSql}`,
         params
       );
       const total = Number(countRow?.total ?? 0);
 
       const [rows] = await pool.query<RowDataPacket[]>(
-        `SELECT id, name, email, role, status, credit_balance, created_at, updated_at
-         FROM users WHERE ${whereSql}
-         ORDER BY created_at DESC, id DESC
+        `SELECT u.id, u.name, u.email, u.role, (${EFFECTIVE_STATUS_SQL}) AS status,
+                u.credit_balance, u.created_at, u.updated_at
+         FROM users u WHERE ${whereSql}
+         ORDER BY u.created_at DESC, u.id DESC
          LIMIT ? OFFSET ?`,
-        [...params, limitNum, offset]
+        [today, ...params, limitNum, offset]
       );
 
       res.json({
@@ -80,10 +91,11 @@ export const listUsers = async (req: Request, res: Response, next: NextFunction)
       : null;
 
     const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT id, name, email, role, status, credit_balance, created_at, updated_at
-       FROM users WHERE ${whereSql}
-       ORDER BY created_at DESC, id DESC${limitNum !== null ? ' LIMIT ?' : ''}`,
-      limitNum !== null ? [...params, limitNum] : params
+      `SELECT u.id, u.name, u.email, u.role, (${EFFECTIVE_STATUS_SQL}) AS status,
+              u.credit_balance, u.created_at, u.updated_at
+       FROM users u WHERE ${whereSql}
+       ORDER BY u.created_at DESC, u.id DESC${limitNum !== null ? ' LIMIT ?' : ''}`,
+      limitNum !== null ? [today, ...params, limitNum] : [today, ...params]
     );
     res.json({ users: rows });
   } catch (err) {
@@ -96,8 +108,10 @@ export const getUser = async (req: Request, res: Response, next: NextFunction) =
   try {
     const { id } = req.params;
     const [rows] = await pool.query<RowDataPacket[]>(
-      'SELECT id, name, email, role, status, credit_balance, created_at, updated_at FROM users WHERE id = ? AND deleted_at IS NULL',
-      [id]
+      `SELECT u.id, u.name, u.email, u.role, (${EFFECTIVE_STATUS_SQL}) AS status,
+              u.credit_balance, u.created_at, u.updated_at
+       FROM users u WHERE u.id = ? AND u.deleted_at IS NULL`,
+      [todayIST(), id]
     );
     if (!rows.length) {
       res.status(404).json({ error: 'User not found.' });

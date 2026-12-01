@@ -5,7 +5,10 @@ import crypto from 'crypto';
 import type { RowDataPacket } from 'mysql2/promise';
 import pool from '../db';
 import { JwtPayload, UserRole, UserStatus } from '../types';
+import { todayIST } from '../utils/dateHelpers';
+import { buildEffectiveUserStatusSql } from '../utils/userStatus';
 
+const EFFECTIVE_STATUS_SQL = buildEffectiveUserStatusSql('u');
 const BCRYPT_ROUNDS = 12;
 
 // ── Helper: sign a JWT ────────────────────────────────────────
@@ -123,9 +126,9 @@ export const login = async (
     }
 
     const [rows] = await pool.query<any[]>(
-      `SELECT id, name, email, password_hash, role, status
-       FROM users WHERE email = ? AND deleted_at IS NULL LIMIT 1`,
-      [email.trim().toLowerCase()]
+      `SELECT u.id, u.name, u.email, u.password_hash, u.role, (${EFFECTIVE_STATUS_SQL}) AS status
+       FROM users u WHERE u.email = ? AND u.deleted_at IS NULL LIMIT 1`,
+      [todayIST(), email.trim().toLowerCase()]
     );
 
     if (rows.length === 0) {
@@ -176,9 +179,10 @@ export const getMe = async (
 ): Promise<void> => {
   try {
     const [rows] = await pool.query<any[]>(
-      `SELECT id, name, email, role, status, credit_balance, created_at, updated_at
-       FROM users WHERE id = ? LIMIT 1`,
-      [req.user!.id]
+      `SELECT u.id, u.name, u.email, u.role, (${EFFECTIVE_STATUS_SQL}) AS status,
+              u.credit_balance, u.created_at, u.updated_at
+       FROM users u WHERE u.id = ? LIMIT 1`,
+      [todayIST(), req.user!.id]
     );
 
     if (rows.length === 0) {
