@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { PoolConnection, RowDataPacket } from 'mysql2/promise';
-import { isValidDate } from '../utils/dateHelpers';
+import { isValidDate, todayIST } from '../utils/dateHelpers';
 import { calculateBookingSchedule, isDuration, type Duration } from '../utils/bookingSchedule';
 import pool from '../db';
 
@@ -123,12 +123,13 @@ export const listAllSeats = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const date = typeof req.query.date === 'string' ? req.query.date : null;
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
     const shift = typeof req.query.shift === 'string' ? req.query.shift : 'all';
-    if (date && !isValidDate(date)) {
+    if (rawDate && !isValidDate(rawDate)) {
       res.status(422).json({ error: 'date must be a valid YYYY-MM-DD date.' });
       return;
     }
+    const targetDate = rawDate || todayIST();
     if (!['all', ...VALID_SHIFTS].includes(shift)) {
       res.status(422).json({ error: 'shift must be all, full, first_half, or second_half.' });
       return;
@@ -142,12 +143,12 @@ export const listAllSeats = async (
        FROM seats s
        LEFT JOIN seat_allocations sa
          ON sa.seat_id = s.id
-        AND sa.allocation_date = COALESCE(?, CURDATE())
+        AND sa.allocation_date = ?
         AND (? = 'all' OR sa.shift = ?)
        LEFT JOIN subscriptions sub ON sub.id = sa.subscription_id
        LEFT JOIN users u ON u.id = sub.user_id
        ORDER BY CAST(SUBSTRING(s.seat_identifier, 2) AS UNSIGNED) ASC, sa.shift ASC`,
-      [date, shift, shift]
+      [targetDate, shift, shift]
     );
     const byId = new Map<number, {
       id: number;

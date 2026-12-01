@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { PoolConnection, RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import pool from '../db';
-import { isValidDate, todayUTC } from '../utils/dateHelpers';
+import { isValidDate, todayIST } from '../utils/dateHelpers';
 import { calculateBookingSchedule, type Duration } from '../utils/bookingSchedule';
 
 const VALID_SHIFTS = ['full', 'first_half', 'second_half'] as const;
@@ -87,7 +87,8 @@ export const createBooking = async (
       res.status(422).json({ error: 'Provide a valid seat_id, pricing_plan_id, start_date, and shift.' });
       return;
     }
-    if (start_date < todayUTC()) {
+    const today = todayIST();
+    if (start_date < today) {
       res.status(422).json({ error: 'start_date cannot be in the past.' });
       return;
     }
@@ -223,6 +224,17 @@ export const createBooking = async (
       [allocationRows]
     );
 
+    // Sync persisted status when the newly booked range covers today (IST)
+    if (allocationDates.includes(today)) {
+      await conn.query(
+        `UPDATE users
+         SET status = 'active'
+         WHERE id = ?
+           AND status != 'blacklisted'`,
+        [userId]
+      );
+    }
+
     // ── Commit ────────────────────────────────────────────
     await conn.commit();
     transactionOpen = false;
@@ -292,11 +304,11 @@ export const getMyBookings = async (
        JOIN seats         s  ON s.id  = sub.seat_id
        JOIN pricing_plans pp ON pp.id = sub.pricing_plan_id
        LEFT JOIN seat_allocations sa ON sa.subscription_id = sub.id
-         AND sa.allocation_date >= UTC_DATE()
+         AND sa.allocation_date >= ?
          AND sub.payment_status = 'completed'
        WHERE sub.user_id = ?
        ORDER BY sub.created_at DESC, sub.id DESC, sa.allocation_date`,
-      [userId]
+      [todayIST(), userId]
     );
 
     const bookingsById = new Map<number, { allocation_dates: string[]; [key: string]: unknown }>();
@@ -455,14 +467,15 @@ export const reassignBooking = async (
       return;
     }
 
+    const today = todayIST();
     await conn.beginTransaction();
 
     // Verify subscription exists
     const [subRows] = await conn.query<RowDataPacket[]>(
       `SELECT id, seat_id, shift FROM subscriptions
-       WHERE id = ? AND payment_status = 'completed' AND end_date >= CURDATE()
+       WHERE id = ? AND payment_status = 'completed' AND end_date >= ?
        LIMIT 1 FOR UPDATE`,
-      [subscriptionId]
+      [subscriptionId, today]
     );
     if (!subRows.length) {
       await conn.rollback();
@@ -500,9 +513,9 @@ export const reassignBooking = async (
     // Get future allocations for this subscription
     const [futureAllocs] = await conn.query<RowDataPacket[]>(
       `SELECT id, allocation_date, shift FROM seat_allocations
-       WHERE subscription_id = ? AND allocation_date >= CURDATE()
+       WHERE subscription_id = ? AND allocation_date >= ?
        FOR UPDATE`,
-      [subscriptionId]
+      [subscriptionId, today]
     );
 
     if (!futureAllocs.length) {
@@ -633,11 +646,12 @@ export const changeBookingSeat = async (
       return;
     }
 
+    const today = todayIST();
     const [targetAllocations] = await conn.query<RowDataPacket[]>(
       `SELECT id, allocation_date, shift FROM seat_allocations
-       WHERE subscription_id = ? AND allocation_date >= CURDATE()
+       WHERE subscription_id = ? AND allocation_date >= ?
        ORDER BY allocation_date FOR UPDATE`,
-      [subscriptionId]
+      [subscriptionId, today]
     );
     if (!targetAllocations.length) {
       await conn.rollback();
@@ -654,11 +668,11 @@ export const changeBookingSeat = async (
          ON moving.allocation_date = destination.allocation_date
         AND moving.subscription_id = ?
        WHERE destination.seat_id = ?
-         AND moving.allocation_date >= CURDATE()
+         AND moving.allocation_date >= ?
          AND destination.shift IN (?)
        ORDER BY destination.allocation_date
        FOR UPDATE`,
-      [subscriptionId, newSeatId, blockedShifts]
+      [subscriptionId, newSeatId, today, blockedShifts]
     );
     if (conflicts.length) {
       await conn.rollback();
@@ -672,8 +686,8 @@ export const changeBookingSeat = async (
     }
 
     await conn.query(
-      'UPDATE seat_allocations SET seat_id = ? WHERE subscription_id = ? AND allocation_date >= CURDATE()',
-      [newSeatId, subscriptionId]
+      'UPDATE seat_allocations SET seat_id = ? WHERE subscription_id = ? AND allocation_date >= ?',
+      [newSeatId, subscriptionId, today]
     );
     await conn.query('UPDATE subscriptions SET seat_id = ? WHERE id = ?', [newSeatId, subscriptionId]);
     await conn.commit();

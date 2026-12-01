@@ -49,3 +49,10 @@ export function isValidDate(value: unknown): value is string {
 export function todayUTC(): string {
   return new Date().toISOString().slice(0, 10);
 }
+
+/**
+ * Returns today's date as 'YYYY-MM-DD' in IST (Asia/Kolkata).
+ */
+export function todayIST(): string {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}

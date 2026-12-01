@@ -200,7 +200,8 @@ Managed via idempotent scripts (`npm run db:init`, `npm run db:migrate`, `npm ru
     - **Allows** a **complementary half-shift** (`first_half` + `second_half`), subject to cubicle availability.
     - **Allows** a **Daily — Full Day** pass to overlap one existing half-shift on an open date across multiple dates with **no separate day cap** (standard full-day cubicle collision rules still apply).
 - **Wallet Credit Deduction:** When `use_wallet_credit: true` is passed, `discount = Math.min(plan.price, user.credit_balance)` is deducted from `users.credit_balance`, logged as `'booking_deduction'` in `wallet_transactions`, and subtracted from `subscriptions.amount_paid` inside the same transaction.
-- **Student Bookings Response (`GET /api/bookings/my`):** Returns each subscription's dates in `YYYY-MM-DD` format along with its remaining `allocation_dates` for the dashboard.
+- **Immediate Status Sync:** Inside the same booking transaction, if the reserved `allocation_dates` include today's IST date (`todayIST()`), the student's `users.status` is updated to `'active'` (`WHERE id = ? AND status != 'blacklisted'`).
+- **Student Bookings Response (`GET /api/bookings/my`):** Returns each subscription's dates in `YYYY-MM-DD` format along with its remaining `allocation_dates` (`allocation_date >= todayIST()`) for the dashboard.
 
 ### B. Availability & Closures Endpoints
 - **New Booking Availability (`GET /api/seats/availability`):**
@@ -224,8 +225,8 @@ A closure recorded **after** a booking is created uses the automatic wallet cred
 - **Staff Fulfillment (`PATCH /api/wallet/payouts/:id`):** Updates status to `'completed'` (settled externally) or `'rejected'` (atomically refunds the amount back to `users.credit_balance`).
 
 ### E. Seat Switching & Reassignment
-- **Student Self-Service (`POST /api/bookings/:id/change-seat`):** Verifies student ownership (`subscription.user_id === req.user.id`), checks `new_seat_id` is operational, locks future slots (`allocation_date >= CURDATE()`) via `FOR UPDATE` (returning `409 Conflict` if occupied), and updates `seat_allocations` (`allocation_date >= CURDATE()`) and `subscriptions.seat_id`.
-- **Staff Reassignment (`POST /api/bookings/:id/reassign`):** Allows `manager` or `admin` to move remaining allocations (`allocation_date >= CURDATE()`) of an active subscription to an operational, conflict-free cubicle inside an ACID transaction.
+- **Student Self-Service (`POST /api/bookings/:id/change-seat`):** Verifies student ownership (`subscription.user_id === req.user.id`), checks `new_seat_id` is operational, locks future slots (`allocation_date >= todayIST()`) via `FOR UPDATE` (returning `409 Conflict` if occupied), and updates `seat_allocations` (`allocation_date >= todayIST()`) and `subscriptions.seat_id`.
+- **Staff Reassignment (`POST /api/bookings/:id/reassign`):** Allows `manager` or `admin` to move remaining allocations (`allocation_date >= todayIST()`) of an active subscription to an operational, conflict-free cubicle inside an ACID transaction.
 
 ### F. Password Management
 - **Authenticated Change (`POST /api/auth/change-password`):** Verifies `currentPassword` against `users.password_hash` (`401` on mismatch), enforces `newPassword !== currentPassword` (`400`), and updates `password_hash`.
@@ -233,9 +234,10 @@ A closure recorded **after** a booking is created uses the automatic wallet cred
 - **Delivery:** Production uses Node's built-in `fetch` to send through Resend. Configure `NODE_ENV=production`, `FRONTEND_URL` as the public HTTPS frontend URL, `RESEND_API_KEY`, and `EMAIL_FROM` from a verified sending domain. The URL defaults to `http://localhost:3000` locally. The sender fallback is Resend's test address `onboarding@resend.dev`. Development logs the link to the backend console. Production logs delivery failures without including the link.
 - **Password reset (`POST /api/auth/reset-password`):** The database checks `expires_at > NOW()`. The password update and token deletion commit together so a link can be redeemed only once.
 
-### G. Server-Side Pagination, Numeric Seat Ordering & Dynamic Cubicle Capacity
-- **Paginated & Searchable Users (`GET /api/users`):**
+### G. Server-Side Pagination, Dynamic User Status, Numeric Seat Ordering & Dynamic Cubicle Capacity
+- **Paginated & Searchable Users (`GET /api/users`, `GET /api/users/:id`, `POST /api/auth/login`, `GET /api/auth/me`):**
   - Accepts optional `?role=student|staff|manager|admin`, `?status=active|inactive|blacklisted`, `?search=`, `?page=`, and `?limit=` (default `50`, max `200`).
+  - Dynamic student status derivation (`src/utils/userStatus.ts`): explicit `status = 'blacklisted'` is always preserved as an override and non-student staff retain their stored `users.status`, while non-blacklisted students dynamically evaluate to `'active'` when they have a completed `seat_allocations` row for today's IST date (`todayIST()`) or `'inactive'` otherwise (used identically across `SELECT` projections and `GET /api/users?status=` filters).
   - Search strategy: sanitizes `BOOLEAN MODE` operators (`[+\-><()~*"@]`); when alphanumeric tokens with length `>= 3` are present, executes `MATCH(name, email) AGAINST (? IN BOOLEAN MODE)` with `+token*` prefix terms alongside prefix `email LIKE ?` (`${trimmed}%`); for shorter 1–2 character queries, uses prefix `(name LIKE ? OR email LIKE ?)` (`${trimmed}%`) to avoid full-table wildcard scans.
   - When `page` is provided, returns `{ data, pagination: { page, limit, total, totalPages } }`.
   - When `page` is omitted, preserves the backwards-compatible `{ users }` array response (and honors optional `limit` for lightweight async autocomplete lookups).
