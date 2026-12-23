@@ -45,13 +45,24 @@ const statements = stripped
 
 // ── Run statements ───────────────────────────────────────────
 (async () => {
+  const sslConfig =
+    process.env.DB_SSL === 'true'
+      ? {
+          rejectUnauthorized: true,
+          ...(process.env.DB_SSL_CA ? { ca: fs.readFileSync(process.env.DB_SSL_CA, 'utf8') } : {}),
+          ...(process.env.DB_SSL_CA_PEM
+            ? { ca: process.env.DB_SSL_CA_PEM.replace(/\\n/g, '\n') }
+            : {}),
+        }
+      : undefined;
+
   const conn = await mysql.createConnection({
     host:     DB_HOST,
     port:     Number(DB_PORT),
     user:     DB_USER,
     password: DB_PASSWORD,
     database: DB_NAME,
-    ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+    ssl: sslConfig,
     multipleStatements: false, // execute one at a time for clear errors
   });
 
@@ -75,25 +86,38 @@ const statements = stripped
     }
   }
 
-  // ── Seed: default Admin user ─────────────────────────────────
-  // Password: Admin@123  (bcrypt, 12 rounds)
-  // Uses INSERT IGNORE so re-running db:init is idempotent.
-  const ADMIN_HASH = '$2b$12$TMhi8NemFMPAA4CoYMpkNuNrFh..tGIwsqQRJUBO1YWTKZX8wiSA.';
-  const seedAdmin = `
-    INSERT IGNORE INTO users (name, email, password_hash, role, status)
-    VALUES ('Admin', 'admin@library.com', '${ADMIN_HASH}', 'admin', 'active')
-  `;
+  // ── Seed: initial Admin user (S6: require SEED_ADMIN_PASSWORD, never hardcode) ──
+  const adminEmail = (process.env.SEED_ADMIN_EMAIL || 'admin@library.com').trim().toLowerCase();
+  const [existingAdmins] = await conn.query(
+    'SELECT id FROM users WHERE email = ? LIMIT 1',
+    [adminEmail]
+  );
 
-  try {
-    await conn.query(seedAdmin);
-    console.log('  ✓  Seeded default admin user (admin@library.com)');
-  } catch (err) {
-    console.error('❌  Admin seed failed:', err.message);
-    await conn.end();
-    process.exit(1);
+  if (existingAdmins.length === 0) {
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD;
+    if (!adminPassword || adminPassword.length < 10) {
+      console.error('❌  SEED_ADMIN_PASSWORD (min 10 chars) must be set to create the initial admin user.');
+      await conn.end();
+      process.exit(1);
+    }
+    const bcrypt = require('bcrypt');
+    const adminHash = await bcrypt.hash(adminPassword, 12);
+    try {
+      await conn.query(
+        `INSERT INTO users (name, email, password_hash, role, status)
+         VALUES ('Admin', ?, ?, 'admin', 'active')`,
+        [adminEmail, adminHash]
+      );
+      console.log(`  ✓  Seeded initial admin user (${adminEmail})`);
+    } catch (err) {
+      console.error('❌  Admin seed failed:', err.message);
+      await conn.end();
+      process.exit(1);
+    }
+  } else {
+    console.log(`  ℹ  Admin user (${adminEmail}) already exists, skipping.`);
   }
 
   await conn.end();
   console.log('\n✅  Schema applied and seed data ready.');
-  console.log('    Admin credentials → email: admin@library.com  |  password: Admin@123');
 })();

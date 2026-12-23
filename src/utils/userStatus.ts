@@ -7,9 +7,9 @@
  * today's IST date (`todayIST()`), or `'inactive'` otherwise.
  */
 
-export type UserStatus = 'active' | 'inactive' | 'blacklisted';
+export type UserStatus = "active" | "inactive" | "blacklisted";
 
-export function buildHasTodayAllocationSql(userAlias = 'u'): string {
+export function buildHasTodayAllocationSql(userAlias = "u"): string {
   return `EXISTS (
   SELECT 1
   FROM seat_allocations sa
@@ -20,7 +20,7 @@ export function buildHasTodayAllocationSql(userAlias = 'u'): string {
 )`;
 }
 
-export function buildEffectiveUserStatusSql(userAlias = 'u'): string {
+export function buildEffectiveUserStatusSql(userAlias = "u"): string {
   const hasTodayAllocation = buildHasTodayAllocationSql(userAlias);
   return `CASE
   WHEN ${userAlias}.status = 'blacklisted' THEN 'blacklisted'
@@ -33,9 +33,9 @@ END`;
 export function buildEffectiveStatusFilter(
   status: UserStatus,
   todayIst: string,
-  userAlias = 'u'
+  userAlias = "u",
 ): { sql: string; params: string[] } {
-  if (status === 'blacklisted') {
+  if (status === "blacklisted") {
     return {
       sql: `${userAlias}.status = 'blacklisted'`,
       params: [],
@@ -43,7 +43,7 @@ export function buildEffectiveStatusFilter(
   }
 
   const hasTodayAllocation = buildHasTodayAllocationSql(userAlias);
-  if (status === 'active') {
+  if (status === "active") {
     return {
       sql: `(${userAlias}.status <> 'blacklisted' AND ((${userAlias}.role = 'student' AND ${hasTodayAllocation}) OR (${userAlias}.role <> 'student' AND ${userAlias}.status = 'active')))`,
       params: [todayIst],
