@@ -47,23 +47,10 @@ export const listUsers = async (
 
     const searchTerm = typeof search === "string" ? search.trim() : "";
     if (searchTerm) {
-      const sanitized = searchTerm.replace(/[+\-><()~*"@]+/g, " ").trim();
-      const tokens = sanitized
-        .split(/\s+/)
-        .map((t) => t.replace(/[^a-zA-Z0-9]/g, ""))
-        .filter((t) => t.length >= 3);
-
-      if (tokens.length > 0) {
-        const booleanQuery = tokens.map((t) => `+${t}*`).join(" ");
-        filters.push(
-          "(MATCH(u.name, u.email) AGAINST (? IN BOOLEAN MODE) OR u.email LIKE ?)",
-        );
-        params.push(booleanQuery, `${searchTerm}%`);
-      } else {
-        const prefix = `${searchTerm}%`;
-        filters.push("(u.name LIKE ? OR u.email LIKE ?)");
-        params.push(prefix, prefix);
-      }
+      const escaped = searchTerm.replace(/[\\%_]/g, "\\$&");
+      const pattern = `%${escaped}%`;
+      filters.push("(u.name LIKE ? OR u.email LIKE ?)");
+      params.push(pattern, pattern);
     }
 
     const whereSql = filters.join(" AND ");

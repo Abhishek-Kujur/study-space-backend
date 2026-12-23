@@ -18,8 +18,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   UNIQUE KEY `uq_users_email` (`email`),
   KEY `idx_users_role` (`role`),
   KEY `idx_users_status` (`status`),
-  KEY `idx_users_role_deleted_created` (`role`, `deleted_at`, `created_at`),
-  FULLTEXT KEY `ft_users_name_email` (`name`, `email`)
+  KEY `idx_users_role_deleted_created` (`role`, `deleted_at`, `created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `seats` (
